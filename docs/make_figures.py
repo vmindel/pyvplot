@@ -134,7 +134,7 @@ def make_vplot_figures() -> None:
     vp_wt = vp.vplot(wt, anchors, flank=260, min_len=25, max_len=215, pos_bin=2, len_bin=2)
     vp_mut = vp.vplot(mut, anchors, flank=260, min_len=25, max_len=215, pos_bin=2, len_bin=2)
 
-    vp_wt_cpm = vp_wt.normalize("cpm").smooth((1.2, 1.2))
+    vp_wt_cpm = vp_wt.normalize("cpm_per_anchor").smooth((1.2, 1.2))
     vp_wt_oe = vp_wt.normalize("expected", expected_from="flank", pseudocount=0.25).smooth((1.2, 1.2))
     vp_diff = vp_mut.diff(vp_wt, mode="log2fc", pseudocount=15.0, smooth_sigma=(1.6, 1.6))
 

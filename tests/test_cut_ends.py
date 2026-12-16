@@ -303,7 +303,7 @@ def test_vplot_records_filter_and_guards_diff_and_normalize():
     v_all = store.vplot(anchors, **kw)
     v_any = store.vplot(anchors, motif_overlap="any", **kw)
     assert v_any.motif_overlap == "any" and "motif_overlap='any'" in repr(v_any)
-    assert v_any.normalize("cpm").motif_overlap == "any"
+    assert v_any.normalize("cpm_per_anchor").motif_overlap == "any"
     with pytest.raises(ValueError, match="motif_overlap"):
         v_any.diff(v_all)
     with pytest.raises(ValueError, match="feature"):
@@ -312,7 +312,7 @@ def test_vplot_records_filter_and_guards_diff_and_normalize():
         v_any.normalize("expected")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        store.vplot(anchors, motif_overlap="none", **kw).normalize("cpm")
+        store.vplot(anchors, motif_overlap="none", **kw).normalize("cpm_per_anchor")
 
 
 def test_extract_events_labels_anchors_by_index():

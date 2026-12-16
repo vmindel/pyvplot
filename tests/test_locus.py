@@ -150,7 +150,7 @@ def test_to_vplot_cpm_uses_the_whole_store_depth(store):
     v = lv.to_vplot(pos_bin=50, len_bin=10)
     assert lv.n_fragments < store.n_fragments
     assert v.n_fragments == store.n_fragments
-    cpm = v.normalize("cpm")
+    cpm = v.normalize("cpm_per_anchor")
     assert cpm.counts.sum() == pytest.approx(v.counts.sum() / (store.n_fragments / 1e6))
 
 

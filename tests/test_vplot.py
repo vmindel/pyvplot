@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -71,8 +73,8 @@ def test_vplot_basic_and_normalizations():
     assert vp.is_diff is False
 
     # Check TF enrichment at center (pos near 0, len near 60)
-    vp_cpm = vp.normalize("cpm")
-    assert vp_cpm.normalization == "cpm"
+    vp_cpm = vp.normalize("cpm_per_anchor")
+    assert vp_cpm.normalization == "cpm_per_anchor"
     expected_scale = (store.n_fragments / 1e6) * len(anchors)
     np.testing.assert_allclose(vp_cpm.counts, vp.counts / expected_scale)
 
@@ -132,7 +134,7 @@ def test_vplot_smoothing_and_differential():
 def test_vplot_marginals_tidy_and_collection():
     store, anchors = _make_tf_and_nucleosome_store(n_anchors=10, tf_strength=20, nuc_strength=20)
     vp1 = store.vplot(anchors, flank=100, min_len=20, max_len=200, pos_bin=10, len_bin=10)
-    vp2 = vp1.normalize("cpm")
+    vp2 = vp1.normalize("cpm_per_anchor")
 
     m_pos = vp1.marginal_position(len_range=(40, 80))
     assert list(m_pos.columns) == ["pos", "value"]
@@ -173,26 +175,61 @@ def _raw_vplot(scale: float = 1.0, n_fragments: int = 2_000_000) -> VPlot:
     )
 
 
-@pytest.mark.parametrize("method", ["cpm", "cpm_total", "per_anchor", "density"])
+@pytest.mark.parametrize("method", ["cpm_per_anchor", "cpm_total", "per_anchor", "density"])
 def test_normalizing_a_normalized_vplot_raises(method: str):
     normalized = _raw_vplot().normalize(method)
     with pytest.raises(ValueError, match="already normalised"):
-        normalized.normalize("cpm")
+        normalized.normalize("cpm_per_anchor")
     # smoothing keeps the unit, and a raw smoothed V-plot can still be normalised
     assert _raw_vplot().smooth(1.0).normalize(method).normalization == method
 
 
 def test_diff_rejects_mixed_units_but_accepts_matching_ones():
     raw = _raw_vplot()
-    cpm = _raw_vplot().normalize("cpm")
+    cpm = _raw_vplot().normalize("cpm_per_anchor")
     with pytest.raises(ValueError, match="different units"):
         raw.diff(cpm)
     with pytest.raises(ValueError, match="different units"):
         cpm.diff(raw)
     with pytest.raises(ValueError, match="different units"):
         cpm.diff(_raw_vplot().normalize("per_anchor"))
-    assert cpm.diff(_raw_vplot(2.0).normalize("cpm")).is_diff
-    assert raw.diff(_raw_vplot(2.0)).is_diff  # two raw V-plots are normalised to CPM first
+    assert cpm.diff(_raw_vplot(2.0).normalize("cpm_per_anchor")).is_diff
+    assert raw.diff(_raw_vplot(2.0)).is_diff  # two raw V-plots are normalised to CPM per anchor first
+
+
+def test_cpm_is_a_deprecated_alias_of_cpm_per_anchor():
+    raw = _raw_vplot()
+    with pytest.warns(FutureWarning, match="cpm_per_anchor"):
+        alias = raw.normalize("cpm")
+    new = raw.normalize("cpm_per_anchor")
+    assert alias.normalization == new.normalization == "cpm_per_anchor"
+    np.testing.assert_array_equal(alias.counts, new.counts)
+    np.testing.assert_allclose(new.counts, raw.counts / (raw.n_fragments / 1e6) / raw.n_anchors)
+    # cpm_total is library-size CPM: no anchor term
+    np.testing.assert_allclose(raw.normalize("cpm_total").counts, raw.counts / (raw.n_fragments / 1e6))
+    # the defaults no longer go through the alias
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert raw.normalize().normalization == "cpm_per_anchor"
+        raw.diff(_raw_vplot(2.0))
+
+
+def test_n_anchors_excludes_anchors_on_chromosomes_missing_from_the_store():
+    store, anchors = _make_tf_and_nucleosome_store(n_anchors=10)
+    kw = dict(flank=300, min_len=20, max_len=220, pos_bin=5, len_bin=5)
+    v = vplot(store, anchors, **kw)
+    with pytest.warns(UserWarning, match="leave them out of n_anchors"):
+        v_extra = vplot(store, pd.concat([anchors, anchors.assign(chrom="chr2")]), **kw)
+    assert v.n_anchors == v_extra.n_anchors == 10
+    assert v_extra.metadata["n_anchors_input"] == 20
+    np.testing.assert_array_equal(v_extra.counts, v.counts)
+    for method in ("cpm_per_anchor", "per_anchor"):
+        np.testing.assert_allclose(v_extra.normalize(method).counts, v.normalize(method).counts)
+    # every anchor missing: an empty V-plot with n_anchors 0, normalisable without dividing by 0
+    with pytest.warns(UserWarning, match="No anchor matched"):
+        v_none = vplot(store, anchors.assign(chrom="2"), **kw)
+    assert v_none.n_anchors == 0
+    assert np.all(v_none.normalize("cpm_per_anchor").counts == 0.0)
 
 
 def test_diff_warns_on_double_smoothing():

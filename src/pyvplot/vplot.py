@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from pyvplot.assays import resolve_len_range
-from pyvplot.extract import accumulate_vplot
+from pyvplot.extract import accumulate_vplot, n_anchors_on_store
 from pyvplot.store import FragmentStore
 
 
@@ -68,7 +68,10 @@ class VPlot:
         1D array of length ``n_len + 1`` giving bin edges along the fragment
         length axis (bp).
     n_anchors:
-        Number of anchors aggregated into this V-plot.
+        Number of anchors aggregated into this V-plot: those on chromosomes where
+        the source store has fragments. Anchors on other chromosomes are left out
+        (their count is in ``metadata["n_anchors_input"]``), so they do not dilute
+        per-anchor normalisations.
     n_fragments:
         Total number of fragments in the source [`FragmentStore`][pyvplot.FragmentStore]
         (used for CPM normalization).
@@ -78,7 +81,7 @@ class VPlot:
         Geometric feature accumulated (``"midpoint"``, ``"cuts"``,
         ``"cuts_proximal"``, etc.).
     normalization:
-        Name of normalization applied (``"raw"``, ``"cpm"``, ``"expected"``,
+        Name of normalization applied (``"raw"``, ``"cpm_per_anchor"``, ``"expected"``,
         ``"log2fc"``, etc.).
     is_diff:
         Whether this object represents a differential V-plot (e.g., mutant vs. WT).
@@ -197,7 +200,7 @@ class VPlot:
 
     def normalize(
         self,
-        method: str = "cpm",
+        method: str = "cpm_per_anchor",
         expected_from: str = "flank",
         flank_frac: float = 0.2,
         pseudocount: float = 1e-6,
@@ -211,8 +214,15 @@ class VPlot:
         ----------
         method:
             Normalization strategy:
-            - ``"cpm"``: counts per million fragments per anchor.
-            - ``"cpm_total"``: counts per million total fragments (summed across anchors).
+            - ``"cpm_per_anchor"``: mean CPM per anchor,
+              ``counts / (n_fragments / 1e6) / n_anchors``. Comparable across
+              anchor sets of different size.
+            - ``"cpm_total"``: library-size CPM, ``counts / (n_fragments / 1e6)``,
+              summed over anchors, so it grows with the number of anchors.
+            - ``"cpm"``: deprecated alias of ``"cpm_per_anchor"`` (warns). On a
+              V-plot it is not plain library-size CPM, unlike
+              [`SignalMatrix.normalize`][pyvplot.SignalMatrix.normalize] and
+              [`to_binned_track`][pyvplot.to_binned_track].
             - ``"per_anchor"``: mean counts per anchor.
             - ``"density"``: normalize grid so total sum equals 1.
             - ``"expected"``: divide each fragment-length row by its expected
@@ -239,9 +249,19 @@ class VPlot:
             )
 
         if m == "cpm":
+            warnings.warn(
+                "VPlot.normalize('cpm') is deprecated: on a V-plot it divides by n_anchors as well "
+                "as library size. Use 'cpm_per_anchor' for the same values, or 'cpm_total' for "
+                "library-size CPM.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            m = "cpm_per_anchor"
+
+        if m == "cpm_per_anchor":
             frag_scale = float(self.n_fragments) / 1e6 if self.n_fragments > 0 else 1.0
             anchor_scale = float(self.n_anchors) if self.n_anchors > 0 else 1.0
-            return self._clone(arr / (frag_scale * anchor_scale), normalization="cpm")
+            return self._clone(arr / (frag_scale * anchor_scale), normalization="cpm_per_anchor")
 
         if m == "cpm_total":
             frag_scale = float(self.n_fragments) / 1e6 if self.n_fragments > 0 else 1.0
@@ -261,7 +281,7 @@ class VPlot:
                 warnings.warn(
                     f"This V-plot keeps only fragments overlapping the motif "
                     f"(motif_overlap={self.motif_overlap!r}), so its flanks are depleted by "
-                    f"construction and {method!r} inflates short-fragment rows. Prefer 'cpm', or "
+                    f"construction and {method!r} inflates short-fragment rows. Prefer 'cpm_per_anchor', or "
                     "compare against an unfiltered V-plot.",
                     UserWarning,
                     stacklevel=2,
@@ -297,13 +317,14 @@ class VPlot:
 
         raise ValueError(
             f"Unknown normalization method {method!r}. Expected one of: "
-            "'cpm', 'cpm_total', 'per_anchor', 'density', 'expected', 'log2_oe', 'row_zscore'."
+            "'cpm_per_anchor', 'cpm_total', 'per_anchor', 'density', 'expected', 'log2_oe', "
+            "'row_zscore' ('cpm' is a deprecated alias of 'cpm_per_anchor')."
         )
 
     def raw_count_scale(self) -> float | None:
         """Value of one raw count in this V-plot's current units, or ``None`` if unknown.
 
-        Known for ``raw``, ``cpm``, ``cpm_total`` and ``per_anchor`` (and smoothed
+        Known for ``raw``, ``cpm_per_anchor``, ``cpm_total`` and ``per_anchor`` (and smoothed
         versions of them); ``None`` for shape-changing normalisations such as
         ``expected`` or ``density``.
         """
@@ -311,7 +332,8 @@ class VPlot:
         n_anc = float(self.n_anchors) if self.n_anchors > 0 else 1.0
         return {
             "raw": 1.0,
-            "cpm": 1.0 / (n_frag * n_anc),
+            "cpm_per_anchor": 1.0 / (n_frag * n_anc),
+            "cpm": 1.0 / (n_frag * n_anc),  # label used before the rename
             "cpm_total": 1.0 / n_frag,
             "per_anchor": 1.0 / n_anc,
         }.get(self.normalization)
@@ -333,7 +355,7 @@ class VPlot:
         mode: str = "log2fc",
         pseudocount: float | None = None,
         smooth_sigma: float | tuple[float, float] | None = None,
-        normalize_first: str | None = "cpm",
+        normalize_first: str | None = "cpm_per_anchor",
         smooth_before: bool = True,
     ) -> VPlot:
         """Compute a differential V-plot comparing ``self`` (e.g., mutant) vs. ``other`` (e.g., WT).
@@ -358,7 +380,8 @@ class VPlot:
             Optional 2D Gaussian smoothing ``(sigma_len, sigma_pos)``.
         normalize_first:
             If both V-plots are ``"raw"`` and ``normalize_first`` is not ``None``,
-            normalize both using this method before differencing (default ``"cpm"``).
+            normalize both using this method before differencing (default
+            ``"cpm_per_anchor"``).
             V-plots that are already normalised must share the same normalisation,
             otherwise a ``ValueError`` is raised.
         smooth_before:
@@ -625,7 +648,7 @@ def vplot(
         ``[center - 0.5, center + 0.5)``, so for an integer centre (a boundary
         between two bases) ``"any"`` keeps fragments touching either flanking
         base. Give ``start``/``end`` for exact motif bounds. Filtering to overlapping fragments
-        empties the flanks by construction: normalise with ``"cpm"``, not
+        empties the flanks by construction: normalise with ``"cpm_per_anchor"``, not
         ``"expected"``.
     use_numba:
         ``None`` uses Numba when installed; ``False`` forces the NumPy path.
@@ -682,12 +705,13 @@ def vplot(
         counts=grid,
         pos_edges=pos_edges,
         len_edges=len_edges,
-        n_anchors=norm.n_anchors,
+        n_anchors=n_anchors_on_store(store, norm),
         n_fragments=store.n_fragments,
         assay=store.assay.name,
         feature=feature,
         normalization="raw",
         is_diff=False,
         genome_len_counts=genome_len_counts,
+        metadata={"n_anchors_input": norm.n_anchors},
         motif_overlap=motif_overlap,
     )

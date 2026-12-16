@@ -129,8 +129,8 @@ class LocusVPlot:
 
         The position axis is ``x``: genomic coordinates when ``coords="genomic"``, so pass
         ``center_line=False`` and a matching ``xlabel`` when plotting it. The V-plot's
-        ``n_fragments`` is the whole store's, so ``normalize("cpm")`` is on the same scale as
-        the aggregate V-plots of that store.
+        ``n_fragments`` is the whole store's, so ``normalize("cpm_per_anchor")`` is on the same
+        scale as the aggregate V-plots of that store.
         """
         from pyvplot.vplot import VPlot
 

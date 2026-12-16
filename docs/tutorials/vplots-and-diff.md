@@ -32,26 +32,26 @@ tf_row = int(np.argmin(np.abs(v_wt.len_centers - 60)))
 nuc_row = int(np.argmin(np.abs(v_wt.len_centers - 155)))
 centre = int(np.argmin(np.abs(v_wt.pos_centers)))
 
-for method in ("cpm", "expected"):
+for method in ("cpm_per_anchor", "expected"):
     n = v_wt.normalize(method)
-    print(f"{method:9s} TF cell {n.counts[tf_row, centre]:8.3f}   nucleosome cell {n.counts[nuc_row, centre]:8.3f}")
+    print(f"{method:14s} TF cell {n.counts[tf_row, centre]:8.3f}   nucleosome cell {n.counts[nuc_row, centre]:8.3f}")
 ```
 
 ```text
-cpm       TF cell   62.381   nucleosome cell    3.810
-expected  TF cell  523.998   nucleosome cell    0.947
+cpm_per_anchor TF cell   62.381   nucleosome cell    3.810
+expected       TF cell  523.998   nucleosome cell    0.947
 ```
 
-In CPM, the colour scale is set by whichever cells are largest. Here that is the TF vertex, because every simulated TF fragment sits within a few bp of the site. In real data TF signal is weaker and more spread out, and the abundant nucleosome band often sets the scale instead. `expected` divides every length row by its own level in the outer 20% of the window (`flank_frac=0.2`), so each row reads as enrichment over its flanks however abundant that length is. The TF vertex and a positioned nucleosome then show up on the same scale.
+In CPM per anchor, the colour scale is set by whichever cells are largest. Here that is the TF vertex, because every simulated TF fragment sits within a few bp of the site. In real data TF signal is weaker and more spread out, and the abundant nucleosome band often sets the scale instead. `expected` divides every length row by its own level in the outer 20% of the window (`flank_frac=0.2`), so each row reads as enrichment over its flanks however abundant that length is. The TF vertex and a positioned nucleosome then show up on the same scale.
 
-- `normalize("cpm")`: absolute signal per anchor per million fragments; use when comparing samples.
+- `normalize("cpm_per_anchor")`: absolute signal per anchor per million fragments; use when comparing samples or anchor sets of different size. (`"cpm"` is a deprecated alias with the same values; `"cpm_total"` is library-size CPM summed over anchors.)
 - `normalize("expected")`: per-row enrichment over the flanks; use to see structure across all lengths. It needs counts in the flanks of every row (pyvplot warns if not).
 - `normalize("expected", expected_from="genome")`: per-row expectation from the store's genome-wide length distribution. It corrects for length composition but not for local accessibility, which is useful when the window is too narrow to have true flanks.
 - `normalize("log2_oe")`: `expected` on a log2 scale.
 
 ## Differential V-plot
 
-`a.diff(b)` gives `a` relative to `b`, so pass the condition of interest first. Raw inputs are CPM-normalised first. The default pseudocount is half a raw count per cell expressed in CPM, one value shared by both samples. The log2FC therefore does not shrink as depth increases, and cells empty in both samples come out as 0.
+`a.diff(b)` gives `a` relative to `b`, so pass the condition of interest first. Raw inputs are first normalised to CPM per anchor. The default pseudocount is half a raw count per cell expressed in CPM, one value shared by both samples. The log2FC therefore does not shrink as depth increases, and cells empty in both samples come out as 0.
 
 ```python
 d = v_ko.diff(v_wt, smooth_sigma=(1.0, 1.0))
@@ -77,8 +77,8 @@ v_ko.normalize("expected").diff(v_wt.normalize("expected"), pseudocount=0.1)
 ## Collapsing to one dimension
 
 ```python
-prof = v_wt.normalize("cpm").marginal_position(len_range="tf")        # positional profile of 20-120 bp fragments
-lens = v_wt.normalize("cpm").marginal_length(pos_range=(-20, 20))     # length distribution at the site
+prof = v_wt.normalize("cpm_per_anchor").marginal_position(len_range="tf")        # positional profile of 20-120 bp fragments
+lens = v_wt.normalize("cpm_per_anchor").marginal_length(pos_range=(-20, 20))     # length distribution at the site
 print(f"20-120 bp midpoints peak at {prof.loc[prof['value'].idxmax(), 'pos']:+.1f} bp")
 print(f"most common length within 20 bp of the site: {lens.loc[lens['value'].idxmax(), 'length']:.1f} bp")
 ```

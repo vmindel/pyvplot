@@ -310,6 +310,22 @@ def normalize_anchors(anchors: Any) -> NormalizedAnchors:
     )
 
 
+def _missing_chroms(store: FragmentStore, norm: NormalizedAnchors) -> list[str]:
+    """Anchor chromosomes on which the store has no fragments."""
+    return [c for c in norm.chrom_groups if c not in store.starts or len(store.starts[c]) == 0]
+
+
+def n_anchors_on_store(store: FragmentStore, norm: NormalizedAnchors) -> int:
+    """Number of anchors on chromosomes where the store has at least one fragment.
+
+    Anchors on other chromosomes cannot receive fragments, so per-anchor
+    normalisations of aggregate V-plots divide by this count, not by
+    ``norm.n_anchors``.
+    """
+    missing = _missing_chroms(store, norm)
+    return int(norm.n_anchors - sum(len(norm.chrom_groups[c]) for c in missing))
+
+
 def _warn_missing_chroms(store: FragmentStore, norm: NormalizedAnchors) -> None:
     """Warn when anchors sit on chromosomes the store has no fragments for.
 
@@ -318,9 +334,7 @@ def _warn_missing_chroms(store: FragmentStore, norm: NormalizedAnchors) -> None:
     """
     if norm.n_anchors == 0:
         return
-    missing = [
-        c for c in norm.chrom_groups if c not in store.starts or len(store.starts[c]) == 0
-    ]
+    missing = _missing_chroms(store, norm)
     if not missing:
         return
     n_missing = int(sum(len(norm.chrom_groups[c]) for c in missing))
@@ -330,7 +344,8 @@ def _warn_missing_chroms(store: FragmentStore, norm: NormalizedAnchors) -> None:
     )
     msg = (
         f"{n_missing} of {norm.n_anchors} anchors are on chromosomes with no fragments in the "
-        f"store ({shown}); their rows will be zero. Store chromosomes: {store_chroms}."
+        f"store ({shown}); their matrix rows will be zero and V-plots leave them out of "
+        f"n_anchors. Store chromosomes: {store_chroms}."
     )
     if n_missing == norm.n_anchors:
         msg += " No anchor matched: check chromosome naming ('chr1' vs '1')."

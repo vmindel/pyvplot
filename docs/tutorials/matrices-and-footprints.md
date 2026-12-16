@@ -129,7 +129,7 @@ partial                 2.0        64.0
 none                   80.0       152.0
 ```
 
-The same two arguments work on `to_matrix` (`feature="cuts_proximal"`) and on `vplot`. A V-plot restricted to overlapping fragments has empty flanks by construction, so normalise it with `"cpm"` rather than `"expected"`.
+The same two arguments work on `to_matrix` (`feature="cuts_proximal"`) and on `vplot`. A V-plot restricted to overlapping fragments has empty flanks by construction, so normalise it with `"cpm_per_anchor"` rather than `"expected"`.
 
 ## Per-anchor protection scores
 
