@@ -12,7 +12,7 @@ import pandas as pd
 
 from pyvplot.assays import get_assay
 from pyvplot.extract import normalize_anchors
-from pyvplot.matrices import CutSiteFootprint, SignalMatrix
+from pyvplot.matrices import CutSiteFootprint, SignalMatrix, _row_profile
 from pyvplot.store import FragmentStore
 from pyvplot.vplot import VPlot
 
@@ -742,6 +742,7 @@ class KmerBiasTable:
             normalization=f"{signal_matrix.normalization}+kmer_bias",
             metadata={**signal_matrix.metadata, "bias_k": self.k},
             motif_overlap=signal_matrix.motif_overlap,
+            on_store=signal_matrix._copy_mask(),
         )
 
     def correct_footprint(
@@ -787,12 +788,8 @@ class KmerBiasTable:
         else:
             seq_list = sequences
 
-        reducer = np.mean if footprint.agg == "mean" else np.sum
-
         def _prof(m: SignalMatrix) -> np.ndarray:
-            if m.n_anchors == 0:
-                return np.zeros(m.n_bins, dtype=np.float64)
-            return np.asarray(reducer(m.values, axis=0), dtype=np.float64)
+            return _row_profile(m, footprint.agg)
 
         if footprint.matrix_plus is not None and footprint.matrix_minus is not None:
             m_plus = self.correct_matrix(
@@ -816,6 +813,7 @@ class KmerBiasTable:
                 normalization=m_plus.normalization,
                 metadata=dict(m_plus.metadata),
                 motif_overlap=footprint.motif_overlap,
+                on_store=m_plus._copy_mask(),
             )
             p_plus = _prof(m_plus)
             p_minus = _prof(m_minus)
@@ -846,6 +844,14 @@ class KmerBiasTable:
             split_by=footprint.split_by,
             motif_overlap=footprint.motif_overlap,
         )
+
+
+
+def _combine_masks(a: np.ndarray | None, b: np.ndarray | None) -> np.ndarray | None:
+    """Rows on the store in both inputs (a missing mask counts as all rows)."""
+    if a is None:
+        return None if b is None else b.copy()
+    return a.copy() if b is None else (a & b)
 
 
 def normalize_by_control(
@@ -915,6 +921,7 @@ def normalize_by_control(
             normalization=f"control_{m}",
             metadata=dict(signal.metadata),
             motif_overlap=signal.motif_overlap,
+            on_store=_combine_masks(signal.on_store, control.on_store),
         )
 
     a = np.asarray(signal, dtype=np.float64)

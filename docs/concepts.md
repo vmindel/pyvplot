@@ -158,7 +158,7 @@ This computes `a` relative to `b`: pass the treatment first and the reference as
 
 | `method` | Definition |
 | :--- | :--- |
-| `cpm` | values / (store fragments / 10⁶). Rows are already per anchor, so `mat.normalize("cpm").mean_profile()` is in the same units as a `cpm_per_anchor` V-plot's `marginal_position()`, as long as every anchor is on a store chromosome (the matrix keeps zero rows for the others and averages over them). |
+| `cpm` | values / (store fragments / 10⁶). Rows are already per anchor, so `mat.normalize("cpm").mean_profile()` is in the same units as a `cpm_per_anchor` V-plot's `marginal_position()`. Anchors on chromosomes absent from the store keep their (zero) rows, flagged `False` in `mat.on_store`, but row means (`mean_profile()`, the heatmap's profile panel, `cut_site_footprint(agg="mean")`) leave them out, as the V-plot's `n_anchors` does. |
 | `rpkm` | CPM / (bin size in kb) |
 | `row_sum` | each anchor row sums to 1 (shape only) |
 | `row_zscore`, `zscore` | per row, or over the whole matrix |
