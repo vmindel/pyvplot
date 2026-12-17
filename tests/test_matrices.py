@@ -141,3 +141,84 @@ def test_footprint_score_pseudocount_is_scale_aware_and_bed_duplicates_are_uniqu
     mat_bed = store.to_matrix(bed, flank=50, bin_size=10)
     assert mat_bed.region_index.tolist() == ["CTCF_0", "CTCF_1"]
     assert mat_bed.to_dataframe()["anchor"].nunique() == 2
+
+
+def _with_missing_chrom(anchors: pd.DataFrame) -> pd.DataFrame:
+    extra = anchors.assign(chrom="chr2")
+    extra.index = [f"{i}_chr2" for i in anchors.index]
+    return pd.concat([anchors, extra])
+
+
+def test_row_means_skip_anchors_on_chromosomes_missing_from_the_store():
+    import warnings
+
+    from pyvplot.matrices import to_matrix
+    from pyvplot.vplot import vplot
+
+    store, anchors = _make_protected_motif_store()
+    both = _with_missing_chrom(anchors)
+    kw = dict(flank=40, bin_size=1, feature="midpoint", len_range=(20, 100))
+    m = to_matrix(store, anchors, **kw)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        m2 = to_matrix(store, both, **kw)
+
+    # rows stay aligned with the anchors; the absent ones are zero and flagged
+    assert m2.n_anchors == 4 and m2.n_anchors_on_store == 2
+    np.testing.assert_array_equal(m2.on_store, [True, True, False, False])
+    assert np.all(m2.values[2:] == 0.0)
+    pd.testing.assert_frame_equal(m2.mean_profile(ci=0.95), m.mean_profile(ci=0.95))
+
+    # the mask survives normalisation and subsetting
+    cpm = m2.normalize("cpm")
+    np.testing.assert_array_equal(cpm.on_store, m2.on_store)
+    pd.testing.assert_frame_equal(cpm.mean_profile(), m.normalize("cpm").mean_profile())
+    sub = m2.subset([3, 0])
+    np.testing.assert_array_equal(sub.on_store, [False, True])
+    assert sub.n_anchors_on_store == 1
+    np.testing.assert_allclose(sub.mean_profile()["mean"], m.values[0])
+
+    # the matrix mean profile is in the same units as a cpm_per_anchor V-plot's marginal
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        v2 = vplot(store, both, flank=40, min_len=20, max_len=101, pos_bin=1, len_bin=1)
+    np.testing.assert_allclose(
+        v2.normalize("cpm_per_anchor").counts.sum(axis=0), cpm.mean_profile()["mean"].to_numpy()
+    )
+
+
+@pytest.mark.parametrize("split_strands", [True, False])
+def test_cut_site_footprint_mean_skips_missing_chromosomes(split_strands: bool):
+    import warnings
+
+    from pyvplot.bias import KmerBiasTable
+
+    store, anchors = _make_protected_motif_store()
+    both = _with_missing_chrom(anchors)
+    kw = dict(flank=40, split_strands=split_strands)
+    fp = cut_site_footprint(store, anchors, **kw)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        fp2 = cut_site_footprint(store, both, **kw)
+        fp2_sum = cut_site_footprint(store, both, agg="sum", **kw)
+    assert fp2.n_anchors == fp.n_anchors == 2
+    np.testing.assert_allclose(fp2.combined, fp.combined)
+    np.testing.assert_allclose(fp2_sum.combined, cut_site_footprint(store, anchors, agg="sum", **kw).combined)
+
+    # bias correction re-aggregates with the same rule
+    table = KmerBiasTable.from_dict({"AC": 3.0}, cut_offset=1)
+    rng = np.random.default_rng(0)
+    seqs = ["".join(rng.choice(list("ACGT"), 81)) for _ in range(4)]
+    strands = list(both["strand"])
+    c1 = table.correct_footprint(fp, seqs[:2], strands=strands[:2])
+    c2 = table.correct_footprint(fp2, seqs, strands=strands)
+    np.testing.assert_allclose(c2.combined, c1.combined)
+    assert c2.matrix_combined.n_anchors_on_store == 2
+
+
+def test_on_store_must_match_the_rows():
+    from pyvplot.matrices import SignalMatrix
+
+    with pytest.raises(ValueError, match="one entry per row"):
+        SignalMatrix(values=np.zeros((3, 4)), region_index=np.arange(3), upstream=2, downstream=2,
+                     bin_size=1, on_store=np.array([True, False]))

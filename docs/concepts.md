@@ -114,7 +114,7 @@ The combined `cuts` profile shows a dip between two edge peaks either way. The s
 
 The motif interval is the BED `start`/`end`, or the `start`/`end` columns of a DataFrame (kept even when a `center` column sets the window centre). Anchors given only as a centre use the 1-bp interval `[center - 0.5, center + 0.5)`. An integer centre is a boundary between two bases, so there `"any"` keeps fragments that touch either base next to it; give `start`/`end` when the motif bounds matter. `"any"` and `"none"` partition the fragments, so their counts add up to the unfiltered result.
 
-Restricting to overlapping fragments confines the signal to the region within half a fragment length of the motif, by construction. Normalise such V-plots with `"cpm"`, not `"expected"` (whose flank background is then depleted; pyvplot warns), and do not feed them to `footprint_score`, whose centre-versus-shoulder contrast becomes circular. `VPlot.diff` refuses to compare V-plots built with different `feature` or `motif_overlap`.
+Restricting to overlapping fragments confines the signal to the region within half a fragment length of the motif, by construction. Normalise such V-plots with `"cpm_per_anchor"`, not `"expected"` (whose flank background is then depleted; pyvplot warns), and do not feed them to `footprint_score`, whose centre-versus-shoulder contrast becomes circular. `VPlot.diff` refuses to compare V-plots built with different `feature` or `motif_overlap`.
 
 **Defaults differ**: `vplot` always defaults to `midpoint`, while `to_matrix` and the track exporters default to the assay's `default_feature` (`cuts` for ChEC and ATAC). In analysis code, pass `feature=` explicitly.
 
@@ -136,25 +136,29 @@ Everything starts as raw counts. CPM always divides by the **total fragments in 
 
 | `method` | Definition | Use it to |
 | :--- | :--- | :--- |
-| `cpm` | counts / (store fragments / 10⁶) / n_anchors | compare samples at the same anchors (the default before `diff`) |
-| `cpm_total` | counts / (store fragments / 10⁶) | compare anchor sets of different size by total signal |
+| `cpm_per_anchor` | counts / (store fragments / 10⁶) / n_anchors | compare samples, or anchor sets of different size, by signal per site (the default before `diff`) |
+| `cpm_total` | counts / (store fragments / 10⁶) | library-size CPM summed over anchors; grows with the number of anchors |
 | `per_anchor` | counts / n_anchors | compare within one library |
 | `density` | counts / grid total | compare shape only |
 | `expected` | each length row / its mean in the outer 20% of positions | see the TF-sized V next to the much more abundant nucleosome band. 1 = flank level |
 | `log2_oe` | log2((obs + pc) / (expected + pc)) | the same on a log scale |
 | `row_zscore` | z-score each length row | shape per length class |
 
+`"cpm"` still works on a V-plot as a deprecated alias of `"cpm_per_anchor"` and raises a `FutureWarning`: unlike `SignalMatrix.normalize("cpm")` and `to_binned_track(normalize="cpm")`, it divides by the anchor count too.
+
+`n_anchors` counts only anchors on chromosomes where the store has fragments. Anchors elsewhere (usually a `chr1` vs `1` mismatch, which pyvplot warns about) cannot receive fragments, so they are left out instead of diluting the per-anchor values; the number passed in is kept in `metadata["n_anchors_input"]`. Anchors on a store chromosome that happen to get no fragments still count.
+
 `expected` needs signal in the flanks. With few anchors or narrow windows, some length rows have no flank counts. Those rows are divided by the tiny pseudocount and swamp the colour scale, and pyvplot warns when it happens. Widen `flank`, coarsen `len_bin`, add anchors, or use `expected_from="genome"`. That option takes the row expectation from the store's genome-wide length distribution, scaled to this V-plot's total. It corrects for length composition but not for local accessibility.
 
 ### Differential V-plots: `v_a.diff(v_b)`
 
-This computes `a` relative to `b`: pass the treatment first and the reference as the argument. If both V-plots are raw, both are first CPM-normalised. The default `mode="log2fc"` adds half a raw count per cell, expressed in the normalised units and shared by both samples (the geometric mean of the two samples' values). The log2FC therefore does not depend on sequencing depth, and a cell empty in both samples is exactly 0. Pass `pseudocount=` to set it yourself, in normalised units. `smooth_sigma=(rows, cols)` applies a Gaussian blur, in bins, before taking the ratio.
+This computes `a` relative to `b`: pass the treatment first and the reference as the argument. If both V-plots are raw, both are first normalised to CPM per anchor. The default `mode="log2fc"` adds half a raw count per cell, expressed in the normalised units and shared by both samples (the geometric mean of the two samples' values). The log2FC therefore does not depend on sequencing depth, and a cell empty in both samples is exactly 0. Pass `pseudocount=` to set it yourself, in normalised units. `smooth_sigma=(rows, cols)` applies a Gaussian blur, in bins, before taking the ratio.
 
 ### Matrices: `SignalMatrix.normalize(method)`
 
 | `method` | Definition |
 | :--- | :--- |
-| `cpm` | values / (store fragments / 10⁶). Rows are already per anchor, so `mat.normalize("cpm").mean_profile()` is in the same units as a CPM V-plot's `marginal_position()`. |
+| `cpm` | values / (store fragments / 10⁶). Rows are already per anchor, so `mat.normalize("cpm").mean_profile()` is in the same units as a `cpm_per_anchor` V-plot's `marginal_position()`. Anchors on chromosomes absent from the store keep their (zero) rows, flagged `False` in `mat.on_store`, but row means (`mean_profile()`, the heatmap's profile panel, `cut_site_footprint(agg="mean")`) leave them out, as the V-plot's `n_anchors` does. |
 | `rpkm` | CPM / (bin size in kb) |
 | `row_sum` | each anchor row sums to 1 (shape only) |
 | `row_zscore`, `zscore` | per row, or over the whole matrix |

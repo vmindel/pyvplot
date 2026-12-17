@@ -60,7 +60,7 @@ print(f"155 bp fragments at the site: {v_oe.counts[nuc_row, centre]:.1f}x flank"
 155 bp fragments at the site: 0.5x flank
 ```
 
-Use `normalize("cpm")` when comparing samples, and `diff()` for mutant vs WT; see [V-plots and differential V-plots](vplots-and-diff.md).
+Use `normalize("cpm_per_anchor")` when comparing samples, and `diff()` for mutant vs WT; see [V-plots and differential V-plots](vplots-and-diff.md).
 
 ```py
 v_oe.plot()                  # matplotlib: returns (fig, ax)

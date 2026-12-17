@@ -213,19 +213,19 @@ def _depth_scaled_vplots():
 def test_normalize_by_control_default_pseudocount_is_scale_aware():
     sig, ctrl = _depth_scaled_vplots()
     raw = normalize_by_control(sig, ctrl, mode="log2fc")
-    cpm = normalize_by_control(sig.normalize("cpm"), ctrl.normalize("cpm"), mode="log2fc")
+    cpm = normalize_by_control(sig.normalize("cpm_per_anchor"), ctrl.normalize("cpm_per_anchor"), mode="log2fc")
     # Same biology whatever the units: the default must not depend on them
     np.testing.assert_allclose(cpm.counts, raw.counts, atol=0.05)
     assert 1.5 < np.median(raw.counts[:, :4]) < 2.5
     # An explicit raw-count pseudocount swamps CPM-scaled values; that is what the default avoids
-    swamped = normalize_by_control(sig.normalize("cpm"), ctrl.normalize("cpm"), mode="log2fc", pseudocount=1.0)
+    swamped = normalize_by_control(sig.normalize("cpm_per_anchor"), ctrl.normalize("cpm_per_anchor"), mode="log2fc", pseudocount=1.0)
     assert np.abs(swamped.counts).max() < 0.01
 
 
 def test_normalize_by_control_rejects_mixed_units():
     sig, ctrl = _depth_scaled_vplots()
     with pytest.raises(ValueError, match="different units"):
-        normalize_by_control(sig.normalize("cpm"), ctrl)
+        normalize_by_control(sig.normalize("cpm_per_anchor"), ctrl)
     m = SignalMatrix(values=np.ones((1, 4)), region_index=np.array([0]), upstream=2, downstream=2,
                      bin_size=1, n_fragments=1_000_000)
     with pytest.raises(ValueError, match="different units"):

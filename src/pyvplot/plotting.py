@@ -481,7 +481,10 @@ def plot_signal_matrix_matplotlib(
     quantile_clip:
         Quantile used for the default upper limit.
     profile:
-        Draw the mean profile (over the plotted rows) above the heatmap.
+        Draw the mean profile (over the plotted rows) above the heatmap. Rows of
+        anchors on chromosomes absent from the store (``mat.on_store``) are
+        drawn but left out of the mean, as in
+        [`mean_profile`][pyvplot.SignalMatrix.mean_profile].
     ci:
         Confidence level of the shaded band around the profile; ``None`` for no band.
     title, xlabel, cbar_label:
@@ -529,15 +532,17 @@ def plot_signal_matrix_matplotlib(
 
     if ax_prof is not None:
         x = mat.bin_centers
-        mean = vals.mean(axis=0) if n else np.zeros(mat.n_bins)
+        pvals = vals if mat.on_store is None else vals[mat.on_store[rows]]
+        n_prof = int(pvals.shape[0])
+        mean = pvals.mean(axis=0) if n_prof else np.zeros(mat.n_bins)
         ax_prof.plot(x, mean, color="#2c3e50", linewidth=1.2)
-        if ci is not None and n > 1:
+        if ci is not None and n_prof > 1:
             z = {0.90: 1.6448536, 0.95: 1.9599640, 0.99: 2.5758293}.get(round(ci, 2))
             if z is None:
                 from scipy.stats import norm as _norm
 
                 z = float(_norm.ppf(0.5 + 0.5 * ci))
-            sem = vals.std(axis=0, ddof=1) / np.sqrt(n)
+            sem = pvals.std(axis=0, ddof=1) / np.sqrt(n_prof)
             ax_prof.fill_between(x, mean - z * sem, mean + z * sem, color="#2c3e50", alpha=0.2, linewidth=0)
         ax_prof.axvline(0.0, color="#666666", linestyle="--", linewidth=0.8, alpha=0.6)
         ax_prof.set_ylabel("Mean")

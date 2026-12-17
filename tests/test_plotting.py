@@ -52,7 +52,7 @@ def test_matplotlib_renderers():
     vp = vplot(store, anchors, flank=100, min_len=30, max_len=190, pos_bin=5, len_bin=5)
     vp_diff = vp.diff(vp, mode="log2fc", smooth_sigma=(1.0, 1.0))
 
-    fig1, _ = plot_vplot_matplotlib(vp.normalize("cpm"), title="WT V-plot")
+    fig1, _ = plot_vplot_matplotlib(vp.normalize("cpm_per_anchor"), title="WT V-plot")
     fig2, _ = plot_vplot_matplotlib(vp_diff, title="Diff V-plot")
     fig3, _ = plot_insert_size_matplotlib(store, log_y=False)
     fig4, _ = plot_insert_size_matplotlib(store, log_y=True)
@@ -69,7 +69,7 @@ def test_matplotlib_renderers():
 def test_plotnine_renderers():
     store, anchors = _make_plot_fixtures()
     vp = vplot(store, anchors, flank=80, min_len=40, max_len=160, pos_bin=10, len_bin=10)
-    vp_norm = vp.normalize("cpm")
+    vp_norm = vp.normalize("cpm_per_anchor")
     vp_diff = vp.diff(vp, mode="log2fc")
 
     p1 = plot_vplot_plotnine(vp_norm, cmap="magma")
@@ -140,6 +140,18 @@ def test_proximity_footprint_and_filtered_vplot_render():
     plt.close(p.draw())
 
     v = store.vplot(motifs, flank=150, pos_bin=5, len_bin=5, feature="cuts_proximal", motif_overlap="any")
-    fig, _ = v.normalize("cpm").plot()
+    fig, _ = v.normalize("cpm_per_anchor").plot()
     fig.canvas.draw()
+    plt.close(fig)
+
+
+def test_matrix_heatmap_profile_skips_rows_absent_from_the_store():
+    from pyvplot.matrices import SignalMatrix
+
+    vals = np.array([[2.0, 4.0, 6.0], [4.0, 8.0, 2.0], [0.0, 0.0, 0.0]])
+    mat = SignalMatrix(values=vals, region_index=np.arange(3), upstream=3, downstream=0, bin_size=1,
+                       on_store=np.array([True, True, False]))
+    fig, (ax_prof, _) = mat.plot(order="mean")
+    np.testing.assert_allclose(ax_prof.lines[0].get_ydata(), mat.mean_profile()["mean"])
+    np.testing.assert_allclose(ax_prof.lines[0].get_ydata(), [3.0, 6.0, 4.0])
     plt.close(fig)

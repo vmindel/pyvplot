@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from pyvplot.assays import resolve_len_range
-from pyvplot.extract import accumulate_matrix
+from pyvplot.extract import accumulate_matrix, anchors_on_store_mask
 from pyvplot.store import FragmentStore
 
 
@@ -58,6 +58,14 @@ class SignalMatrix:
     motif_overlap:
         Motif-overlap filter used at extraction (``None``, ``"any"``,
         ``"full"`` or ``"none"``).
+    on_store:
+        Optional 1D boolean array, one entry per row: ``False`` for anchors on
+        chromosomes where the source store has no fragments (set by
+        [`to_matrix`][pyvplot.to_matrix]). Their rows are kept, all zero, so
+        rows still line up with the anchors, but row means
+        ([`mean_profile`][pyvplot.SignalMatrix.mean_profile], the heatmap's
+        profile panel, ``cut_site_footprint(agg="mean")``) leave them out.
+        ``None`` treats every row as on the store.
     """
 
     values: np.ndarray
@@ -72,6 +80,17 @@ class SignalMatrix:
     normalization: str = "raw"
     metadata: dict[str, Any] = field(default_factory=dict)
     motif_overlap: str | None = None
+    on_store: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.on_store is not None:
+            mask = np.asarray(self.on_store, dtype=bool)
+            if mask.shape != (self.values.shape[0],):
+                raise ValueError(
+                    f"`on_store` must have one entry per row ({self.values.shape[0]}), "
+                    f"got shape {mask.shape}."
+                )
+            self.on_store = mask
 
     def __repr__(self) -> str:
         lr = "all" if self.len_range is None else f"{self.len_range[0]}-{self.len_range[1]} bp"
@@ -91,8 +110,20 @@ class SignalMatrix:
         return int(self.values.shape[0])
 
     @property
+    def n_anchors_on_store(self) -> int:
+        """Rows whose anchor is on a chromosome with fragments: the ``n`` of row means."""
+        return self.n_anchors if self.on_store is None else int(self.on_store.sum())
+
+    @property
     def n_bins(self) -> int:
         return int(self.values.shape[1])
+
+    def _store_rows(self) -> np.ndarray:
+        """``values`` restricted to rows on the store, for row means."""
+        return self.values if self.on_store is None else self.values[self.on_store]
+
+    def _copy_mask(self) -> np.ndarray | None:
+        return None if self.on_store is None else self.on_store.copy()
 
     @property
     def bin_edges(self) -> np.ndarray:
@@ -204,6 +235,7 @@ class SignalMatrix:
             normalization=m,
             metadata=dict(self.metadata),
             motif_overlap=self.motif_overlap,
+            on_store=self._copy_mask(),
         )
 
     def raw_count_scale(self) -> float | None:
@@ -236,10 +268,15 @@ class SignalMatrix:
             normalization=self.normalization,
             metadata=dict(self.metadata),
             motif_overlap=self.motif_overlap,
+            on_store=None if self.on_store is None else self.on_store[idx_arr].copy(),
         )
 
     def mean_profile(self, ci: float | None = None) -> pd.DataFrame:
         """Compute aggregate positional profile across anchors.
+
+        Rows of anchors on chromosomes absent from the store (``on_store``) are
+        left out, so they do not dilute the mean; ``n`` is
+        [`n_anchors_on_store`][pyvplot.SignalMatrix.n_anchors_on_store].
 
         Parameters
         ----------
@@ -247,15 +284,16 @@ class SignalMatrix:
             Optional confidence interval level (e.g., ``0.95``) computed via
             normal approximation (``mean +/- z * sem``).
         """
-        n = self.n_anchors
+        rows = self._store_rows()
+        n = int(rows.shape[0])
         if n == 0:
             cols = ["pos", "mean", "std", "sem"]
             if ci is not None:
                 cols.extend(["ci_low", "ci_high"])
             return pd.DataFrame(columns=cols)
 
-        mean = np.mean(self.values, axis=0)
-        std = np.std(self.values, axis=0, ddof=1 if n > 1 else 0)
+        mean = np.mean(rows, axis=0)
+        std = np.std(rows, axis=0, ddof=1 if n > 1 else 0)
         sem = std / np.sqrt(float(n))
         df = pd.DataFrame(
             {
@@ -290,6 +328,16 @@ class SignalMatrix:
                 "value": self.values.ravel(),
             }
         )
+
+
+
+def _row_profile(m: SignalMatrix, agg: str) -> np.ndarray:
+    """Mean or sum over rows; the mean skips rows of anchors absent from the store."""
+    rows = m._store_rows() if agg == "mean" else m.values
+    if rows.shape[0] == 0:
+        return np.zeros(m.n_bins, dtype=np.float64)
+    reducer = np.mean if agg == "mean" else np.sum
+    return np.asarray(reducer(rows, axis=0), dtype=np.float64)
 
 
 def to_matrix(
@@ -371,6 +419,7 @@ def to_matrix(
         assay=store.assay.name,
         normalization="raw",
         motif_overlap=motif_overlap,
+        on_store=anchors_on_store_mask(store, norm),
     )
     if normalize is not None:
         mat = mat.normalize(normalize)
@@ -398,7 +447,8 @@ class CutSiteFootprint:
     matrix_minus:
         Optional per-anchor [`SignalMatrix`][pyvplot.SignalMatrix] for ``-`` cuts.
     n_anchors:
-        Number of anchors aggregated.
+        Number of anchors aggregated: those on chromosomes where the store has
+        fragments, the ``n`` of the ``agg="mean"`` profiles.
     agg:
         Aggregation mode (``"mean"`` or ``"sum"``).
     proximal, distal:
@@ -539,8 +589,6 @@ def cut_site_footprint(
             "the combined profile is computed."
         )
 
-    reducer = np.mean if agg == "mean" else np.sum
-
     def _mat(feat: str) -> SignalMatrix:
         return to_matrix(
             store,
@@ -557,9 +605,7 @@ def cut_site_footprint(
         )
 
     def _profile(m: SignalMatrix) -> np.ndarray:
-        if m.n_anchors == 0:
-            return np.zeros(m.n_bins, dtype=np.float64)
-        return np.asarray(reducer(m.values, axis=0), dtype=np.float64)
+        return _row_profile(m, agg)
 
     if split_strands:
         feats = ("cuts_plus", "cuts_minus") if split_by == "strand" else ("cuts_proximal", "cuts_distal")
@@ -576,6 +622,7 @@ def cut_site_footprint(
             assay=m_a.assay,
             normalization=m_a.normalization,
             motif_overlap=motif_overlap,
+            on_store=m_a._copy_mask(),
         )
         p_a, p_b = _profile(m_a), _profile(m_b)
         keep = keep_matrices
@@ -583,7 +630,7 @@ def cut_site_footprint(
             "pos": m_a.bin_centers,
             "combined": p_a + p_b,
             "matrix_combined": m_comb if keep else None,
-            "n_anchors": m_a.n_anchors,
+            "n_anchors": m_a.n_anchors_on_store,
             "agg": agg,
             "split_by": split_by,
             "motif_overlap": motif_overlap,
@@ -605,7 +652,7 @@ def cut_site_footprint(
         pos=m_comb.bin_centers,
         combined=_profile(m_comb),
         matrix_combined=m_comb if keep_matrices else None,
-        n_anchors=m_comb.n_anchors,
+        n_anchors=m_comb.n_anchors_on_store,
         agg=agg,
         split_by=None,
         motif_overlap=motif_overlap,

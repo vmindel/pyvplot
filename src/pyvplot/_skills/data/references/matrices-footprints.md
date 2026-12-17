@@ -14,7 +14,8 @@ mat_cut = frags.to_matrix(anchors, flank=100,  bin_size=1,  feature="cuts",     
 
 `vp.SignalMatrix` supports:
 - `.normalize(method)` — `"cpm"`, `"rpkm"`, `"zscore"`, `"row_zscore"`, `"row_sum"`
-- `.mean_profile(ci=0.95)` — DataFrame (`pos`, `mean`, `std`, `sem`, `ci_low`, `ci_high`)
+- `.mean_profile(ci=0.95)` — DataFrame (`pos`, `mean`, `std`, `sem`, `ci_low`, `ci_high`); averages only rows with `on_store == True` (`n = .n_anchors_on_store`)
+- `.on_store` — boolean per row, `False` for anchors on chromosomes with no fragments in the store (rows kept, all zero). Carried through `normalize`, `subset`, bias correction and `normalize_by_control`; `None` on hand-built matrices means all rows
 - `.subset(indices)` — filter/reorder anchor rows
 - `.to_dataframe()` — tidy DataFrame (`anchor`, `pos`, `value`)
 - Duck-typed dict access (`mat["values"]`, `mat["region_index"]`, `mat["upstream"]`, `mat["downstream"]`, `mat["bin_size"]`) and `np.asarray(mat)`.

@@ -5,7 +5,7 @@
 Outputs (all prefixed by --out):
     .frags.npz             fragment store; reused if newer than the BAM and built with the same settings
     .qc.json               fragment counts, length stats, size-bin fractions
-    .vplot.png             V-plot, CPM and flank-normalised side by side
+    .vplot.png             V-plot, CPM per anchor and flank-normalised side by side
     .vplot.tsv.gz          tidy V-plot (pos, length, value) for ggplot2
     .footprint.png         strand-separated 1-bp cut profile
     .footprint.tsv.gz      tidy cut profile (pos, strand, signal)
@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> None:
     v = store.vplot(args.motifs, flank=args.flank, min_len=20, max_len=250, pos_bin=5, len_bin=5)
     v.to_dataframe().to_csv(prefix + ".vplot.tsv.gz", sep="\t", index=False)
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
-    v.normalize("cpm").plot(ax=axes[0], title="CPM")
+    v.normalize("cpm_per_anchor").plot(ax=axes[0], title="CPM per anchor")
     v.normalize("expected", expected_from="flank").plot(ax=axes[1], title="Observed / flank")
     fig.tight_layout()
     fig.savefig(prefix + ".vplot.png", dpi=150)
