@@ -23,7 +23,7 @@ print(v_wt)
 VPlot(pos=[-250, 250) bp step 5, length=[20, 200) bp step 5, shape=(36, 100), n_anchors=100, feature='midpoint', normalization='raw', assay='chec')
 ```
 
-Choosing the axes: `pos_bin` and `len_bin` trade resolution for noise. With a few hundred anchors, 5 bp in both is a reasonable start; with tens of thousands, 1–2 bp works. `max_len - min_len` must be a multiple of `len_bin`, and `2 * flank` a multiple of `pos_bin`.
+Choosing pixel size: `pos_bin` is the x-axis pixel width (position, in bp) and `len_bin` is the y-axis pixel height (fragment length, in bp). With `pos_bin=5, len_bin=5`, each pixel pools a 5 × 5 bp box (25× more fragments than 1 × 1 bp), trading sharpness for a smoother signal. Use `5` in both for 50–500 anchors and `1`–`2` for thousands of anchors. Both must divide their axis evenly (`(2 * flank) % pos_bin == 0` and `(max_len - min_len) % len_bin == 0`) so there is no partial leftover bin at the edge.
 
 ## Which normalisation
 

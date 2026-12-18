@@ -649,10 +649,18 @@ def vplot(
         Length axis, half-open ``[min_len, max_len)`` bp. ``max_len - min_len``
         must be a multiple of ``len_bin``.
     pos_bin:
-        Bin width along position (bp). ``upstream + downstream`` must be a
-        multiple of it.
+        Width of each pixel along the x-axis (distance from the anchor, in bp).
+        For example, ``pos_bin=5`` groups positions ``[0, 5), [5, 10), ...`` into
+        one column each. Larger values pool more fragments per pixel (cleaner on
+        small anchor sets; e.g. ``5`` for 50–500 anchors, ``1``–``2`` for
+        thousands). Must evenly divide the total window ``upstream + downstream``
+        (or ``2 * flank``) so every column has the same width.
     len_bin:
-        Bin width along fragment length (bp).
+        Height of each pixel along the y-axis (fragment length, in bp). For
+        example, ``len_bin=5`` groups lengths ``[20, 25), [25, 30), ...`` into
+        one row each. Larger values reduce noise by pooling nearby fragment
+        lengths. Must evenly divide ``max_len - min_len`` so every row has the
+        same height.
     feature:
         Which point of each fragment is placed on the position axis:
         ``"midpoint"`` (default; the classic V-plot), ``"cuts"`` (both ends,

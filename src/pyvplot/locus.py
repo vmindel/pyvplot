@@ -134,9 +134,12 @@ class LocusVPlot:
     ) -> VPlot:
         """Bin the points into a [`VPlot`][pyvplot.VPlot] over this window (``n_anchors=1``).
 
-        The position axis is ``x``: genomic coordinates when ``coords="genomic"``, so pass
-        ``center_line=False`` and a matching ``xlabel`` when plotting it. The V-plot's
-        ``n_fragments`` is the whole store's, so ``normalize("cpm_per_anchor")`` is on the same
+        ``pos_bin`` and ``len_bin`` set the pixel size (in bp) along the x-axis
+        (position) and y-axis (fragment length); larger bins pool more fragments
+        per pixel for a smoother heatmap. The position axis is ``x``: genomic
+        coordinates when ``coords="genomic"``, so pass ``center_line=False`` and
+        a matching ``xlabel`` when plotting it. The V-plot's ``n_fragments`` is
+        the whole store's, so ``normalize("cpm_per_anchor")`` is on the same
         scale as the aggregate V-plots of that store.
         """
         from pyvplot.vplot import VPlot
