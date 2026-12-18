@@ -66,7 +66,7 @@ KO vs WT at the TF vertex: -7.54 log2FC
 KO vs WT in the nucleosome band: 0.09 log2FC
 ```
 
-`smooth_sigma=(rows, cols)` is a Gaussian blur in bins, applied to each V-plot before the ratio (`smooth_before=False` smooths the ratio instead). Other modes are `"subtract"`, `"ratio"` and `"zscore"`. `d.plot()` uses a diverging colour map centred on 0.
+`smooth_sigma=(rows, cols)` is a Gaussian blur in bins, applied to each V-plot before the ratio (`smooth_before=False` smooths the ratio instead). Other modes are `"subtract"`, `"ratio"` and `"zscore"`. `d.plot()` automatically uses a diverging `RdBu_r` colour map centred on `0` (or centred on `1.0` with `TwoSlopeNorm` for `mode="ratio"`), and signed normalisations (`"log2_oe"`, `"row_zscore"`) do the same. Pass `marginals=True` to `v.plot()` to attach 1D positional and length marginals above and to the right of the V-plot.
 
 The nucleosome band moves slightly even though it is identical in both simulations. CPM divides by total fragments, and the KO library lacks the TF fragments, so everything else in it is a slightly larger share. Real libraries behave the same way. If TF fragments are a sizeable fraction of one library, compare V-plots normalised to their own flanks as a check. With these inputs the default pseudocount falls back to 0.5, so set one that suits O/E values:
 
@@ -121,11 +121,11 @@ lv.to_vplot(pos_bin=5, len_bin=5).normalize("expected", expected_from="genome") 
 wt.locus_vplot("chr1:7170-7970").plot()    # no motif: midpoints, genomic x axis
 ```
 
-Regions and motifs are 0-based and half-open (BED), not UCSC's 1-based `chr1:1,001-2,000`. `motif_overlap="any"|"full"|"none"` keeps fragments that touch, contain or miss the motif.
+Regions and motifs are 0-based and half-open (BED), not UCSC's 1-based `chr1:1,001-2,000`. They can be strings (`"chr1:7170-7970"`), `(chrom, start, end[, strand])` tuples, or any region-like object with `.chrom`, `.start`, and `.end` attributes (e.g., `pygenomic_tracks.Region`). `motif_overlap="any"|"full"|"none"` keeps fragments that touch, contain or miss the motif.
 
 ## Several conditions in one figure
 
-`VPlotCollection` stacks labelled V-plots into one tidy table for faceting:
+`VPlotCollection` stacks labelled V-plots for shared-scale multi-panel `matplotlib` grids (`coll.plot(...)`) or tidy DataFrame export (`coll.to_dataframe()`):
 
 ```python
 coll = (
@@ -144,10 +144,10 @@ VPlotCollection(2 V-plots: condition=WT; condition=KO)
 ```
 
 ```py
-coll.plot_plotnine(facet="~ condition")          # plotnine facet_wrap / facet_grid formula
+fig, axes = coll.plot(cols="condition")               # shared-scale matplotlib grid (also rows="tf", cols="condition", or ncols=2)
 tidy.to_csv("vplots.tsv.gz", sep="\t", index=False)   # or facet in ggplot2
 ```
 
 ![Comparison of CPM, expected-normalized, and differential V-plots](../img/vplot_norm_comparison.png)
 
-![Faceted plotnine VPlotCollection across transcription factors and conditions](../img/vplot_plotnine_facet.png)
+![Shared-scale matplotlib VPlotCollection grid across transcription factors and conditions](../img/vplot_collection.png)

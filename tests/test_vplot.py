@@ -237,3 +237,31 @@ def test_diff_warns_on_double_smoothing():
     b = _raw_vplot(2.0).smooth(1.0)
     with pytest.warns(UserWarning, match="already smoothed"):
         a.diff(b, smooth_sigma=(1.0, 1.0))
+    with pytest.warns(UserWarning, match="already smoothed"):
+        d_after = a.diff(b, smooth_sigma=(1.0, 1.0), smooth_before=False)
+    assert "smooth_sigma" in d_after.metadata
+
+
+def test_marginal_inclusive_bounds_signed_diff_and_reserved_extra_cols():
+    # Length 120 must be included in marginal_position(len_range='tf') at len_bin=1
+    store = FragmentStore(
+        starts={"chr1": np.array([940], dtype=np.int32)},
+        ends={"chr1": np.array([1060], dtype=np.int32)},  # exact length 120, midpoint 1000
+        assay="chec",
+    )
+    anchors = pd.DataFrame({"chrom": ["chr1"], "center": [1000]})
+    vp = store.vplot(anchors, flank=50, min_len=20, max_len=150, pos_bin=5, len_bin=1)
+    assert vp.marginal_position(len_range="tf")["value"].sum() == 1.0
+    assert vp.marginal_position(len_range=(120, 120))["value"].sum() == 1.0
+    assert vp.marginal_length(pos_range=(0, 0))["value"].sum() == 1.0
+
+    # Signed normalizations cannot be diffed with log2fc or ratio
+    vp_z = _raw_vplot().normalize("row_zscore")
+    with pytest.raises(ValueError, match="counts \\+ pseudocount > 0"):
+        vp_z.diff(vp_z, mode="log2fc", pseudocount=0.0)
+    with pytest.raises(ValueError, match="counts \\+ pseudocount > 0"):
+        vp_z.diff(vp_z, mode="ratio", pseudocount=0.0)
+
+    # Reserved extra_cols guard
+    with pytest.raises(ValueError, match="reserved"):
+        vp.to_dataframe(pos="bad")

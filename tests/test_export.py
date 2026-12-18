@@ -141,3 +141,35 @@ def test_to_bigwig_warns_about_chromosomes_missing_from_chrom_sizes(tmp_path: Pa
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         to_bigwig(store, tmp_path / "o2.bw", chrom_sizes={"chr1": 1000}, feature="midpoint", bin_size=10, chroms=["chr1"])
+
+
+def test_coverage_conservation_with_clipped_last_bin_and_pymisha_gintervals_all(monkeypatch: pytest.MonkeyPatch):
+    import pandas as pd
+
+    # Fragment [15, 30) clipped to chrom_sizes={'chr1': 25}: 10 bp survive (5 bp in [10,20), 5 bp in [20,25))
+    store = FragmentStore(
+        starts={"chr1": np.array([15], dtype=np.int32), "chrUn": np.array([10], dtype=np.int32)},
+        ends={"chr1": np.array([30], dtype=np.int32), "chrUn": np.array([40], dtype=np.int32)},
+        assay="chec",
+    )
+    cov = to_binned_track(store, feature="coverage", bin_size=10, normalize=None, chroms=["chr1"], chrom_sizes={"chr1": 25})
+    assert cov["end"].tolist() == [20, 25]
+    # [10,20) avg coverage = 5/10 = 0.5; [20,25) avg coverage = 5/5 = 1.0 -> total bp = 5 + 5 = 10
+    np.testing.assert_allclose(cov["value"].to_numpy(), [0.5, 1.0])
+    total_bp = float(np.sum(cov["value"] * (cov["end"] - cov["start"])))
+    assert total_bp == pytest.approx(10.0)
+
+    # to_pymisha auto-fetches chrom_sizes from gintervals_all(), clips end bins, and warns on unknown chroms
+    captured: dict[str, object] = {}
+    fake_pm = types.ModuleType("pymisha")
+    fake_pm.gintervals_all = lambda: pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [25]})  # type: ignore[attr-defined]
+    fake_pm.gtrack_create_sparse = lambda name, desc, iv, vals: captured.update(intervals=iv, values=vals)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymisha", fake_pm)
+
+    with pytest.warns(UserWarning, match="chrUn"):
+        to_pymisha(store, "test.cov", feature="coverage", bin_size=10, mode="sparse", normalize=None)
+    iv_out = captured["intervals"]
+    assert isinstance(iv_out, pd.DataFrame)
+    assert iv_out["chrom"].unique().tolist() == ["chr1"]
+    assert int(iv_out["end"].max()) <= 25
+    np.testing.assert_allclose(captured["values"], [0.5, 1.0])

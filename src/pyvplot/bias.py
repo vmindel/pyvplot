@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gzip
-from collections.abc import Collection, Sequence
+import json
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,7 @@ import pandas as pd
 from pyvplot.assays import get_assay
 from pyvplot.extract import normalize_anchors
 from pyvplot.matrices import CutSiteFootprint, SignalMatrix, _row_profile
-from pyvplot.store import FragmentStore
+from pyvplot.store import FragmentStore, load_intervals, merge_intervals
 from pyvplot.vplot import VPlot
 
 _BASE_TO_INT = np.full(256, -1, dtype=np.int8)
@@ -65,6 +67,27 @@ def _encode_sequence_kmers(seq: str, k: int) -> np.ndarray:
 _KMER_CHUNK = 4_000_000
 
 
+def _rc_kmer_lut(k: int) -> np.ndarray:
+    """Lookup table mapping each 2-bit k-mer integer code to its reverse-complement code."""
+    codes = np.arange(4**k, dtype=np.int64)
+    rc = np.zeros(4**k, dtype=np.int64)
+    tmp = codes
+    for _ in range(k):
+        rc = (rc << 2) | (3 - (tmp & 3))
+        tmp >>= 2
+    return rc
+
+
+def _decode_kmers(k: int) -> list[str]:
+    """Return all ``4**k`` k-mer strings in 2-bit integer code order."""
+    alphabet = "ACGT"
+    out: list[str] = []
+    for idx in range(4**k):
+        chars = [alphabet[(idx >> (2 * shift)) & 3] for shift in range(k - 1, -1, -1)]
+        out.append("".join(chars))
+    return out
+
+
 def _count_kmers(
     seq: str, k: int, k_starts: np.ndarray, chunk: int = _KMER_CHUNK
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -95,6 +118,44 @@ def _count_kmers(
     return background, observed
 
 
+def _count_kmers_both_strands(
+    seq: str,
+    k: int,
+    plus_starts: np.ndarray,
+    minus_starts: np.ndarray,
+    rc_lut: np.ndarray,
+    chunk: int = _KMER_CHUNK,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-pass k-mer counter for both forward and reverse-complement cleavage frames."""
+    n_codes = 4**k
+    bg_fwd = np.zeros(n_codes, dtype=np.float64)
+    observed = np.zeros(n_codes, dtype=np.float64)
+    n_kmers = len(seq) - k + 1
+    if n_kmers <= 0:
+        return bg_fwd, observed
+    p_s = np.sort(plus_starts[(plus_starts >= 0) & (plus_starts < n_kmers)])
+    m_s = np.sort(minus_starts[(minus_starts >= 0) & (minus_starts < n_kmers)])
+    for a in range(0, n_kmers, chunk):
+        b = min(a + chunk, n_kmers)
+        codes = _encode_sequence_kmers(seq[a : b + k - 1], k)
+        valid = codes[codes >= 0]
+        if len(valid):
+            bg_fwd += np.bincount(valid, minlength=n_codes)
+        lo_p, hi_p = np.searchsorted(p_s, [a, b])
+        if hi_p > lo_p:
+            hit = codes[p_s[lo_p:hi_p] - a]
+            hit = hit[hit >= 0]
+            if len(hit):
+                observed += np.bincount(hit, minlength=n_codes)
+        lo_m, hi_m = np.searchsorted(m_s, [a, b])
+        if hi_m > lo_m:
+            hit = codes[m_s[lo_m:hi_m] - a]
+            hit = hit[hit >= 0]
+            if len(hit):
+                observed += np.bincount(rc_lut[hit], minlength=n_codes)
+    return bg_fwd + bg_fwd[rc_lut], observed
+
+
 def _read_fasta(path: Path) -> dict[str, str]:
     """Read a plain or gzipped FASTA into ``{name: sequence}`` (name = first word of header)."""
     opener = gzip.open if path.suffix == ".gz" else open
@@ -115,20 +176,31 @@ def _read_fasta(path: Path) -> dict[str, str]:
     return out
 
 
-def _open_genome(sequences: Any) -> Any:
-    """Open a FASTA path (via ``pysam.FastaFile`` when available); pass other inputs through."""
+def _open_genome(sequences: Any) -> tuple[Any, bool]:
+    """Open a FASTA path (via ``pysam.FastaFile`` when available); returns ``(handle, owned)``."""
     if not isinstance(sequences, (str, Path)):
-        return sequences
+        return sequences, False
     path = Path(sequences)
     if not path.exists():
         raise FileNotFoundError(f"FASTA file not found: {path}")
     try:
         import pysam
 
-        return pysam.FastaFile(str(path))
+        return pysam.FastaFile(str(path)), True
     except (ImportError, OSError, ValueError):
         # No pysam, plain-gzip FASTA, or no write access for the .fai index.
-        return _read_fasta(path)
+        return _read_fasta(path), False
+
+
+@contextmanager
+def _managed_genome(sequences: Any) -> Iterator[Any]:
+    """Open ``sequences`` and close any ``pysam.FastaFile`` handle opened by pyvplot."""
+    genome, owned = _open_genome(sequences)
+    try:
+        yield genome
+    finally:
+        if owned and hasattr(genome, "close"):
+            genome.close()
 
 
 def _get_chrom_seq(sequences: Any, chrom: str) -> str | None:
@@ -147,11 +219,12 @@ def _get_chrom_seq(sequences: Any, chrom: str) -> str | None:
 
 
 def _exclude_by_chrom(exclude: Any) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Group ``exclude`` intervals (a ``chrom, start, end`` DataFrame or ``(chrom, start, end)``
-    tuples, 0-based half-open) by chromosome as ``{chrom: (starts, ends)}``."""
+    """Group ``exclude`` intervals (BED path, DataFrame, or ``(chrom, start, end)`` tuples) by chrom."""
     if exclude is None:
         return {}
-    if isinstance(exclude, pd.DataFrame):
+    if isinstance(exclude, (str, Path)):
+        df = load_intervals(exclude, what="Exclude regions")
+    elif isinstance(exclude, pd.DataFrame):
         missing = {"chrom", "start", "end"} - set(exclude.columns)
         if missing:
             raise ValueError(f"`exclude` is missing columns {sorted(missing)}.")
@@ -178,23 +251,39 @@ def _mask_sequence(seq: str, intervals: tuple[np.ndarray, np.ndarray] | None) ->
     n = len(seq)
     s = np.clip(intervals[0], 0, n)
     e = np.clip(intervals[1], 0, n)
-    ok = e > s
-    if not ok.any():
+    ms, me = merge_intervals(s, e)
+    if len(ms) == 0:
         return seq
-    diff = np.bincount(s[ok], minlength=n + 1) - np.bincount(e[ok], minlength=n + 1)
     arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8).copy()
-    arr[np.cumsum(diff[:n]) > 0] = ord("N")
+    for a, b in zip(ms.tolist(), me.tolist(), strict=True):
+        arr[a:b] = ord("N")
     return arr.tobytes().decode("ascii")
 
 
-def _fetch_subseq(genome: Any, chrom_cache: dict[str, str | None], chrom: str, start: int, end: int) -> str:
+def _fetch_subseq(
+    genome: Any,
+    chrom_cache: dict[str, str | None],
+    chrom: str,
+    start: int,
+    end: int,
+    len_cache: dict[str, int | None] | None = None,
+) -> str:
     """Fetch genomic interval ``[start, end)`` padding out-of-bounds or missing chromosomes with ``'N'``."""
     width = end - start
     if width <= 0:
         return ""
     if hasattr(genome, "fetch") and not isinstance(genome, dict):
         try:
-            chrom_len = int(genome.get_reference_length(chrom)) if hasattr(genome, "get_reference_length") else None
+            if len_cache is not None and chrom in len_cache:
+                chrom_len = len_cache[chrom]
+            else:
+                chrom_len = (
+                    int(genome.get_reference_length(chrom))
+                    if hasattr(genome, "get_reference_length")
+                    else None
+                )
+                if len_cache is not None:
+                    len_cache[chrom] = chrom_len
             s0 = max(0, start)
             e0 = min(chrom_len, end) if chrom_len is not None else max(0, end)
             if e0 <= s0:
@@ -204,6 +293,8 @@ def _fetch_subseq(genome: Any, chrom_cache: dict[str, str | None], chrom: str, s
             pad_r = width - pad_l - len(core)
             return ("N" * pad_l) + core + ("N" * max(0, pad_r))
         except (KeyError, ValueError):
+            if len_cache is not None:
+                len_cache[chrom] = 0
             return "N" * width
 
     if chrom not in chrom_cache:
@@ -282,29 +373,30 @@ def extract_anchor_sequences(
     if norm.n_anchors == 0:
         return []
 
-    genome = _open_genome(sequences)
     chrom_cache: dict[str, str | None] = {}
+    len_cache: dict[str, int | None] = {}
     out: list[str] = []
 
     width = up + dn + pad_l + pad_r
-    for i in range(norm.n_anchors):
-        chrom = str(norm.chroms[i])
-        c = float(norm.centers[i])
-        if int(norm.strands[i]) >= 0:
-            # extract_events puts the cut at boundary b in bin floor(b - c + up), so bin 0 is
-            # boundary ceil(c - up). Centres are half-integers for odd-width motifs, where
-            # floor(c) - up would shift every k-mer by one base.
-            g_start = int(np.ceil(c - up)) - pad_l
-            sub = _fetch_subseq(genome, chrom_cache, chrom, g_start, g_start + width)
-        else:
-            # '-' anchors: bin floor(c - b + up), so bin 0 is boundary floor(c + up), and the
-            # window is read reverse-complemented. Stranded 5'-end reads sit at their base's
-            # leading edge (s + 1 on '-' anchors), the same boundary, so the window is shared.
-            g_end = int(np.floor(c + up)) + pad_l
-            sub = _fetch_subseq(genome, chrom_cache, chrom, g_end - width, g_end)
-            if orient:
-                sub = reverse_complement(sub)
-        out.append(sub)
+    with _managed_genome(sequences) as genome:
+        for i in range(norm.n_anchors):
+            chrom = str(norm.chroms[i])
+            c = float(norm.centers[i])
+            if int(norm.strands[i]) >= 0:
+                # extract_events puts the cut at boundary b in bin floor(b - c + up), so bin 0 is
+                # boundary ceil(c - up). Centres are half-integers for odd-width motifs, where
+                # floor(c) - up would shift every k-mer by one base.
+                g_start = int(np.ceil(c - up)) - pad_l
+                sub = _fetch_subseq(genome, chrom_cache, chrom, g_start, g_start + width, len_cache)
+            else:
+                # '-' anchors: bin floor(c - b + up), so bin 0 is boundary floor(c + up), and the
+                # window is read reverse-complemented. Stranded 5'-end reads sit at their base's
+                # leading edge (s + 1 on '-' anchors), the same boundary, so the window is shared.
+                g_end = int(np.floor(c + up)) + pad_l
+                sub = _fetch_subseq(genome, chrom_cache, chrom, g_end - width, g_end, len_cache)
+                if orient:
+                    sub = reverse_complement(sub)
+            out.append(sub)
     return out
 
 
@@ -364,11 +456,51 @@ class KmerBiasTable:
         w = np.ascontiguousarray(weights, dtype=np.float64)
         if w.shape != (expected_size,):
             raise ValueError(f"Expected weights of shape ({expected_size},), got {w.shape}.")
+        if not np.all(np.isfinite(w)) or np.any(w < 0.0):
+            raise ValueError("K-mer bias weights must be finite and non-negative.")
         self.k: int = int(k)
         self.weights: np.ndarray = w
         self.cut_offset: int = k // 2 if cut_offset is None else int(cut_offset)
         if not (0 <= self.cut_offset < self.k):
             raise ValueError(f"cut_offset must be in [0, {self.k - 1}], got {self.cut_offset}.")
+        self._rc_lut: np.ndarray | None = None
+
+    def _get_rc_lut(self) -> np.ndarray:
+        if self._rc_lut is None:
+            self._rc_lut = _rc_kmer_lut(self.k)
+        return self._rc_lut
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """Export all ``4**k`` k-mers and their weights as a DataFrame (``kmer``, ``weight``)."""
+        return pd.DataFrame({"kmer": _decode_kmers(self.k), "weight": self.weights})
+
+    def save(self, path: str | Path) -> Path:
+        """Persist this bias table to ``.npz`` (exact, fast) or ``.tsv`` / ``.tsv.gz``."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        name_l = out_path.name.lower()
+        if name_l.endswith((".tsv", ".tsv.gz", ".csv", ".csv.gz")):
+            sep = "," if (name_l.endswith(".csv") or name_l.endswith(".csv.gz")) else "\t"
+            self.to_dataframe().to_csv(out_path, sep=sep, index=False)
+            return out_path
+        if out_path.suffix.lower() != ".npz":
+            out_path = out_path.with_name(out_path.name + ".npz")
+        meta = json.dumps({"k": self.k, "cut_offset": self.cut_offset})
+        np.savez(out_path, __meta__=np.array(meta, dtype=np.str_), weights=self.weights)
+        return out_path
+
+    @classmethod
+    def load(cls, path: str | Path, cut_offset: int | None = None) -> KmerBiasTable:
+        """Load a persisted [`KmerBiasTable`][pyvplot.KmerBiasTable] from ``.npz`` or TSV/CSV."""
+        in_path = Path(path)
+        name_l = in_path.name.lower()
+        if name_l.endswith((".tsv", ".tsv.gz", ".csv", ".csv.gz")):
+            return cls.from_table(in_path, cut_offset=cut_offset, normalize=False)
+        with np.load(in_path, allow_pickle=False) as data:
+            meta = json.loads(str(data["__meta__"].item()))
+            weights = np.ascontiguousarray(data["weights"], dtype=np.float64)
+            off = int(meta["cut_offset"]) if cut_offset is None else int(cut_offset)
+            return cls(k=int(meta["k"]), weights=weights, cut_offset=off)
 
     def __repr__(self) -> str:
         return (
@@ -396,6 +528,8 @@ class KmerBiasTable:
             raise ValueError("kmer_scores dictionary cannot be empty.")
         first_kmer = next(iter(kmer_scores))
         k = len(first_kmer)
+        if k < 1 or k > 12:
+            raise ValueError(f"k must be between 1 and 12, got {k}.")
         weights = np.ones(4**k, dtype=np.float64)
         seen_mask = np.zeros(4**k, dtype=np.bool_)
         for kmer, val in kmer_scores.items():
@@ -423,7 +557,8 @@ class KmerBiasTable:
         """Load a k-mer bias table from a TSV/CSV file or `pandas.DataFrame`."""
         if isinstance(table, (str, Path)):
             p = Path(table)
-            sep = "," if p.suffix.lower() == ".csv" else "\t"
+            name_l = p.name.lower()
+            sep = "," if (name_l.endswith(".csv") or name_l.endswith(".csv.gz")) else "\t"
             df = pd.read_csv(p, sep=sep)
         else:
             df = table
@@ -482,47 +617,55 @@ class KmerBiasTable:
         ValueError
             If none of the store's chromosomes are found in ``sequences``.
         """
-        sequences = _open_genome(sequences)
+        if k < 1 or k > 12:
+            raise ValueError(f"k must be between 1 and 12, got {k}.")
+        if pseudocount < 0.0:
+            raise ValueError(f"`pseudocount` must be non-negative, got {pseudocount}.")
         offset = k // 2 if cut_offset is None else int(cut_offset)
+        if not (0 <= offset < k):
+            raise ValueError(f"cut_offset must be in [0, {k - 1}], got {offset}.")
         n_kmers = 4**k
+        rc_lut = _rc_kmer_lut(k)
         obs_counts = np.zeros(n_kmers, dtype=np.float64)
         bg_counts = np.zeros(n_kmers, dtype=np.float64)
 
         target_chroms = list(store.chroms) if chroms is None else [c for c in store.chroms if c in set(chroms)]
         excluded = _exclude_by_chrom(exclude)
         n_used = 0
-        for chrom in target_chroms:
-            seq = _get_chrom_seq(sequences, chrom)
-            if seq is None or len(seq) < k:
-                continue
-            seq = _mask_sequence(seq, excluded.get(chrom))
-            n_used += 1
-            n_seq = len(seq)
+        with _managed_genome(sequences) as genome:
+            for chrom in target_chroms:
+                seq = _get_chrom_seq(genome, chrom)
+                if seq is None or len(seq) < k:
+                    continue
+                seq = _mask_sequence(seq, excluded.get(chrom))
+                n_used += 1
 
-            starts = store.starts[chrom]
-            ends = store.ends[chrom]
-            if store.strands is not None:
-                # One 5' base per read: the cut sits just before the base itself.
-                st = store.strands[chrom]
-                plus_pos = starts[st >= 0]
-                minus_pos = starts[st < 0]
-            else:
-                # Cuts are the boundaries `start` and `end`. The base just after the left
-                # boundary is `start`; in the reverse-complement reading the base just after
-                # the right boundary is `end - 1`.
-                plus_pos = starts
-                minus_pos = ends - 1
+                starts = store.starts[chrom]
+                ends = store.ends[chrom]
+                if store.strands is not None:
+                    # One 5' base per read: the cut sits just before the base itself.
+                    st = store.strands[chrom]
+                    plus_pos = starts[st >= 0]
+                    minus_pos = starts[st < 0]
+                else:
+                    # Cuts are the boundaries `start` and `end`. The base just after the left
+                    # boundary is `start`; in the reverse-complement reading the base just after
+                    # the right boundary is `end - 1`.
+                    plus_pos = starts
+                    minus_pos = ends - 1
 
-            # Left cuts: the k-mer starts `offset` bases before the cut base.
-            bg, obs = _count_kmers(seq, k, plus_pos.astype(np.int64) - offset)
-            bg_counts += bg
-            obs_counts += obs
-            # Right cuts: position p on the forward strand is (n_seq - 1 - p) on the
-            # reverse complement, scored in that frame.
-            rc_cut = (n_seq - 1) - minus_pos.astype(np.int64)
-            bg, obs = _count_kmers(reverse_complement(seq), k, rc_cut - offset)
-            bg_counts += bg
-            obs_counts += obs
+                # Left cuts: forward k-mer starts at `plus_pos - offset`.
+                # Right cuts: RC k-mer around `minus_pos` is the RC of the forward k-mer
+                # starting at `minus_pos - (k - 1 - offset)`.
+                bg, obs = _count_kmers_both_strands(
+                    seq,
+                    k,
+                    plus_pos.astype(np.int64) - offset,
+                    minus_pos.astype(np.int64) - (k - 1 - offset),
+                    rc_lut,
+                )
+                bg_counts += bg
+                obs_counts += obs
 
         if n_used == 0:
             raise ValueError(
@@ -530,12 +673,25 @@ class KmerBiasTable:
                 f"{' ...' if len(target_chroms) > 5 else ''}) were found in `sequences`. "
                 "Check chromosome naming ('chr1' vs '1')."
             )
-        obs_freq = (obs_counts + pseudocount) / np.sum(obs_counts + pseudocount)
-        bg_freq = (bg_counts + pseudocount) / np.sum(bg_counts + pseudocount)
-        weights = obs_freq / bg_freq
-        mean_w = float(np.mean(weights))
-        if mean_w > 0.0:
-            weights /= mean_w
+        total_obs = float(np.sum(obs_counts))
+        total_bg = float(np.sum(bg_counts))
+        if total_obs <= 0.0 or total_bg <= 0.0:
+            weights = np.ones(n_kmers, dtype=np.float64)
+        else:
+            # Shrink observed counts against expected counts under uniform cleavage so that
+            # rare/absent k-mers shrink cleanly toward neutral 1.0 instead of inflating by N_bg / N_obs.
+            expected_obs = bg_counts * (total_obs / total_bg)
+            if pseudocount > 0.0:
+                weights = (obs_counts + pseudocount) / (expected_obs + pseudocount)
+            else:
+                weights = np.where(
+                    expected_obs > 0.0,
+                    obs_counts / np.where(expected_obs > 0.0, expected_obs, 1.0),
+                    1.0,
+                )
+            mean_w = float(np.mean(weights))
+            if mean_w > 0.0:
+                weights /= mean_w
         return cls(k=k, weights=weights, cut_offset=offset)
 
     def score_sequence(self, seq: str, strand: str | int = "+") -> np.ndarray:
@@ -596,26 +752,68 @@ class KmerBiasTable:
         """
         if frame not in {"forward", "reverse", "both"}:
             raise ValueError(f"Invalid frame {frame!r}; expected 'forward', 'reverse' or 'both'.")
-        if len(sequences) == 0:
+        n_seqs = len(sequences)
+        if n_seqs == 0:
             return np.empty((0, 0), dtype=np.float64)
+        if strands is not None and len(strands) != n_seqs:
+            raise ValueError(
+                f"Length of `strands` ({len(strands)}) must match number of sequences ({n_seqs})."
+            )
         seq_len = len(sequences[0])
-        out = np.ones((len(sequences), seq_len), dtype=np.float64)
+        oriented: list[str] = []
         for i, seq in enumerate(sequences):
             if len(seq) != seq_len:
                 raise ValueError(
                     f"All anchor sequences must have equal length ({seq_len}), got {len(seq)} at index {i}."
                 )
             st = "+" if strands is None else strands[i]
+            oriented.append(reverse_complement(seq) if st in {"-", "-1", -1} else seq)
+
+        if seq_len < self.k:
+            return np.ones((n_seqs, seq_len), dtype=np.float64)
+
+        raw = np.frombuffer(
+            "".join(oriented).encode("ascii", errors="replace"), dtype=np.uint8
+        ).reshape(n_seqs, seq_len)
+        bases = _BASE_TO_INT[raw].astype(np.int64)
+        n_kmers = seq_len - self.k + 1
+        codes = np.zeros((n_seqs, n_kmers), dtype=np.int64)
+        valid = np.ones((n_seqs, n_kmers), dtype=np.bool_)
+        for offset in range(self.k):
+            b = bases[:, offset : offset + n_kmers]
+            valid &= b >= 0
+            codes = (codes << 2) | np.where(b >= 0, b, 0)
+
+        fwd_out: np.ndarray | None = None
+        if frame in {"forward", "both"}:
+            fwd_out = np.ones((n_seqs, seq_len), dtype=np.float64)
+            pos_f = np.arange(n_kmers, dtype=np.int64) + self.cut_offset
+            in_b = (pos_f >= 0) & (pos_f < seq_len)
+            if np.any(in_b):
+                cols = pos_f[in_b]
+                c_sub = codes[:, in_b]
+                v_sub = valid[:, in_b]
+                fwd_out[:, cols] = np.where(v_sub, self.weights[np.where(v_sub, c_sub, 0)], 1.0)
             if frame == "forward":
-                out[i] = self.score_sequence(seq, strand=st)
-            elif frame == "reverse":
-                out[i] = self.score_sequence_reverse(seq, strand=st, stranded=stranded)
-            else:
-                out[i] = 0.5 * (
-                    self.score_sequence(seq, strand=st)
-                    + self.score_sequence_reverse(seq, strand=st, stranded=stranded)
-                )
-        return out
+                return fwd_out
+
+        rev_out = np.ones((n_seqs, seq_len), dtype=np.float64)
+        rc_lut = self._get_rc_lut()
+        # Forward k-mer at index i corresponds to reverse-frame bin i + k - cut_offset (paired-end,
+        # valid in [1, seq_len)) or i + k - 1 - cut_offset (stranded, valid in [0, seq_len)).
+        rev_shift = (self.k - 1 - self.cut_offset) if stranded else (self.k - self.cut_offset)
+        pos_r = np.arange(n_kmers, dtype=np.int64) + rev_shift
+        min_pos = 0 if stranded else 1
+        in_r = (pos_r >= min_pos) & (pos_r < seq_len)
+        if np.any(in_r):
+            cols_r = pos_r[in_r]
+            c_sub = codes[:, in_r]
+            v_sub = valid[:, in_r]
+            rev_out[:, cols_r] = np.where(v_sub, self.weights[rc_lut[np.where(v_sub, c_sub, 0)]], 1.0)
+        if frame == "reverse":
+            return rev_out
+        assert fwd_out is not None
+        return 0.5 * (fwd_out + rev_out)
 
     @staticmethod
     def correct_profile(
@@ -676,7 +874,21 @@ class KmerBiasTable:
             raise ValueError(
                 f"Sequence bias correction requires bin_size=1, got bin_size={signal_matrix.bin_size}."
             )
-        stranded = _is_stranded_assay(signal_matrix.assay)
+        if signal_matrix.normalization.endswith("+kmer_bias"):
+            raise ValueError(
+                f"This matrix is already k-mer bias corrected ({signal_matrix.normalization!r}); "
+                "correcting it again would compound the bias division."
+            )
+        if signal_matrix.normalization in {"zscore", "row_zscore", "control_log2fc", "control_subtract"}:
+            raise ValueError(
+                f"Sequence bias correction cannot be applied to signed normalization "
+                f"{signal_matrix.normalization!r}; correct raw, 'cpm', or 'rpkm' counts first."
+            )
+        stranded = (
+            signal_matrix.is_stranded
+            if signal_matrix.is_stranded is not None
+            else _is_stranded_assay(signal_matrix.assay)
+        )
         if anchors is not None:
             _check_anchor_rows(anchors, signal_matrix)
             seq_list: Sequence[str] = extract_anchor_sequences(
@@ -743,6 +955,7 @@ class KmerBiasTable:
             metadata={**signal_matrix.metadata, "bias_k": self.k},
             motif_overlap=signal_matrix.motif_overlap,
             on_store=signal_matrix._copy_mask(),
+            is_stranded=signal_matrix.is_stranded,
         )
 
     def correct_footprint(
@@ -814,6 +1027,7 @@ class KmerBiasTable:
                 metadata=dict(m_plus.metadata),
                 motif_overlap=footprint.motif_overlap,
                 on_store=m_plus._copy_mask(),
+                is_stranded=m_plus.is_stranded,
             )
             p_plus = _prof(m_plus)
             p_minus = _prof(m_minus)
@@ -844,7 +1058,6 @@ class KmerBiasTable:
             split_by=footprint.split_by,
             motif_overlap=footprint.motif_overlap,
         )
-
 
 
 def _combine_masks(a: np.ndarray | None, b: np.ndarray | None) -> np.ndarray | None:
@@ -888,6 +1101,20 @@ def normalize_by_control(
     if isinstance(signal, SignalMatrix) and isinstance(control, SignalMatrix):
         if signal.shape != control.shape:
             raise ValueError(f"Shape mismatch: {signal.shape} vs {control.shape}.")
+        if (
+            signal.upstream != control.upstream
+            or signal.downstream != control.downstream
+            or signal.bin_size != control.bin_size
+        ):
+            raise ValueError(
+                f"Window/bin mismatch: [-{signal.upstream}, +{signal.downstream}) step {signal.bin_size} "
+                f"vs [-{control.upstream}, +{control.downstream}) step {control.bin_size}."
+            )
+        if not np.array_equal(
+            np.asarray(signal.region_index).astype(str),
+            np.asarray(control.region_index).astype(str),
+        ):
+            raise ValueError("Signal and control matrices have different anchor order or IDs.")
         if signal.normalization != control.normalization:
             raise ValueError(
                 f"Signal and control are in different units: {signal.normalization!r} vs "
@@ -902,6 +1129,11 @@ def normalize_by_control(
         if pseudocount is None:
             sa, sb = signal.raw_count_scale(), control.raw_count_scale()
             pseudocount = 0.5 * float(np.sqrt(sa * sb)) if sa is not None and sb is not None else 0.5
+        if m in {"ratio", "log2fc"} and (np.any(a + pseudocount <= 0.0) or np.any(b + pseudocount <= 0.0)):
+            raise ValueError(
+                f"normalize_by_control(mode={mode!r}) requires non-negative values + pseudocount > 0; "
+                "use mode='subtract' for signed inputs."
+            )
         if m == "ratio":
             vals = (a + pseudocount) / (b + pseudocount)
         elif m == "log2fc":
@@ -922,6 +1154,13 @@ def normalize_by_control(
             metadata=dict(signal.metadata),
             motif_overlap=signal.motif_overlap,
             on_store=_combine_masks(signal.on_store, control.on_store),
+            is_stranded=signal.is_stranded,
+        )
+
+    if isinstance(signal, (VPlot, SignalMatrix)) or isinstance(control, (VPlot, SignalMatrix)):
+        raise TypeError(
+            f"Signal and control must have the same type (both VPlot, both SignalMatrix, "
+            f"or both arrays); got {type(signal).__name__} and {type(control).__name__}."
         )
 
     a = np.asarray(signal, dtype=np.float64)

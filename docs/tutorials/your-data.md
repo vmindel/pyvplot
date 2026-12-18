@@ -30,6 +30,13 @@ atac = vp.FragmentStore.from_fragments_bed("fragments.tsv.gz", assay="atac")
 
 # Any table with chrom/start/end columns (0-based, half-open).
 store = vp.FragmentStore.from_dataframe(df, assay="mnase")
+
+# Selective chromosome load (.npz or .parquet — Parquet skips unread row groups).
+chr1 = vp.FragmentStore.load("chec.frags.parquet", chroms=["chr1"])
+
+# Filter by named size bin or downsample to a matched depth for fair comparisons.
+tf_only = store.filter(len_range="tf")
+matched = store.downsample(n=5_000_000, seed=0)   # or fraction=0.5
 ```
 
 ### Blacklist regions

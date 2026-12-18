@@ -58,9 +58,10 @@ frags.save("sample.frags.npz", compressed=True)
 frags.save("sample.frags.parquet")          # requires pyvplot[io] (pyarrow)
 
 frags = vp.FragmentStore.load("sample.frags.npz")
+frags_chr1 = vp.FragmentStore.load("sample.frags.parquet", chroms=["chr1"])   # selective chromosome load
 ```
 
-Both `.npz` and `.parquet` preserve `assay`, `strands` (for `chip_exo`), `metadata`, and sort order.
+Both `.npz` and `.parquet` preserve `assay`, `strands` (for `chip_exo`), `metadata`, and sort order. Parquet files store one row group per chromosome so `chroms=` reads only requested chromosomes.
 
 ## Blacklist regions
 
@@ -71,10 +72,11 @@ clean = frags.exclude_regions(df_with_chrom_start_end, mode="overlap")   # or "m
 
 `exclude_regions` takes a BED path (plain or `.gz`) or a DataFrame with `chrom`/`chr`/`seqnames`, `start`, `end` (0-based, half-open). Default `mode="overlap"` drops fragments sharing at least one base with a region. `n_fragments` (and so CPM) counts only kept fragments. The removal is recorded in `metadata["exclude_regions"]`. A warning is raised when no region is on a store chromosome (`chr1` vs `1`). `from_bam` and `from_fragments_bed` accept `exclude_regions=` / `exclude_mode=`; `pyvplot-report` has `--blacklist` / `--blacklist-mode`.
 
-## Filtering & Merging
+## Filtering, Downsampling & Merging
 
 ```python
-tf_frags = frags.filter(min_len=20, max_len=120, exclude_chroms={"chrM"}, dedup=True)
+tf_frags = frags.filter(len_range="tf", exclude_chroms={"chrM"}, dedup=True)   # or min_len=20, max_len=120
+sub_frags = frags.downsample(n=5_000_000, seed=0)                              # or fraction=0.5 (depth matching)
 merged = vp.FragmentStore.merge([rep1, rep2], dedup=False)
 ```
 

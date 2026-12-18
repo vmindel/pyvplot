@@ -22,7 +22,7 @@ _REGION_RE = re.compile(r"^\s*([^:\s]+):([\d,]+)-([\d,]+)(?::([+-]))?\s*$")
 
 
 def _parse_region(spec: Any, what: str) -> tuple[str, int, int, str | None]:
-    """Parse ``"chr:start-end[:strand]"`` or ``(chrom, start, end[, strand])`` (0-based, half-open)."""
+    """Parse ``"chr:start-end[:strand]"``, ``(chrom, start, end[, strand])``, or a ``Region``-like object."""
     if isinstance(spec, str):
         m = _REGION_RE.match(spec)
         if m is None:
@@ -36,10 +36,19 @@ def _parse_region(spec: Any, what: str) -> tuple[str, int, int, str | None]:
         st = str(spec[3]) if len(spec) == 4 else None
         if st is not None and st not in {"+", "-"}:
             raise ValueError(f"{what} strand must be '+' or '-', got {st!r}.")
+    elif all(hasattr(spec, attr) for attr in ("chrom", "start", "end")):
+        chrom, s, e = str(spec.chrom), int(spec.start), int(spec.end)
+        raw_st = getattr(spec, "strand", None)
+        st = None if raw_st is None else str(raw_st)
+        if st is not None and st not in {"+", "-"}:
+            raise ValueError(f"{what} strand must be '+' or '-', got {st!r}.")
     else:
         raise TypeError(
-            f"{what} must be 'chrom:start-end' or a (chrom, start, end[, strand]) tuple, got {type(spec).__name__}."
+            f"{what} must be 'chrom:start-end', a (chrom, start, end[, strand]) tuple, "
+            f"or an object with chrom/start/end attributes; got {type(spec).__name__}."
         )
+    if s < 0:
+        raise ValueError(f"{what} {spec!r} has start < 0 ({s}); genomic coordinates are 0-based.")
     if e <= s:
         raise ValueError(f"{what} {spec!r} has end <= start; intervals are [start, end).")
     return chrom, s, e, st
@@ -87,10 +96,8 @@ class LocusVPlot:
     metadata: dict[str, Any] = field(default_factory=dict)
     store_n_fragments: int = 0
     orient: bool = True
-    # 1-bp histogram of every fragment length in the source store (index = length), for
-    # to_vplot()'s genome_len_counts. A histogram, not the lengths: a few kB instead of 4 bytes
-    # per fragment held by every LocusVPlot.
-    _genome_len_hist: np.ndarray | None = field(default=None, repr=False)
+    # Cached (unique_lengths, counts) from the source store for to_vplot()'s genome_len_counts.
+    _genome_len_counts: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         mt = "" if self.motif is None else f", motif={self.motif[0]}-{self.motif[1]}({self.motif_strand})"
@@ -157,11 +164,14 @@ class LocusVPlot:
                 np.add.at(counts, (li[ok], pi[ok]), 1.0)
 
         genome_len_counts: np.ndarray | None = None
-        if self._genome_len_hist is not None:
+        if self._genome_len_counts is not None:
             # Same [lo, hi) cut as the locus counts and store.vplot; the last bin may be short.
-            cum = np.concatenate([[0], np.cumsum(self._genome_len_hist)])
-            e = np.clip(np.minimum(lo + len_bin * np.arange(n_len + 1), hi), 0, len(cum) - 1)
-            genome_len_counts = (cum[e[1:]] - cum[e[:-1]]).astype(np.float64)
+            uniq_l, cnt_l = self._genome_len_counts
+            genome_len_counts = np.zeros(n_len, dtype=np.float64)
+            in_range = (uniq_l >= lo) & (uniq_l < hi)
+            if np.any(in_range):
+                bins_g = (uniq_l[in_range] - lo) // len_bin
+                np.add.at(genome_len_counts, bins_g, cnt_l[in_range])
 
         return VPlot(
             counts=counts,
@@ -181,12 +191,6 @@ class LocusVPlot:
         from pyvplot.plotting import plot_locus_matplotlib
 
         return plot_locus_matplotlib(self, **kwargs)
-
-    def plot_plotnine(self, **kwargs: Any) -> Any:
-        """Scatter of the points with ``plotnine``; returns a ``ggplot``."""
-        from pyvplot.plotting import plot_locus_plotnine
-
-        return plot_locus_plotnine(self, **kwargs)
 
 
 def locus_vplot(
@@ -285,21 +289,32 @@ def locus_vplot(
         overlap_mode="any", motif_overlap=motif_overlap,
     )
 
+    cols = {
+        "midpoint": [("rel_mid", "midpoint")],
+        "cuts": [("rel_proximal", "proximal"), ("rel_distal", "distal")] if has_motif
+        else [("rel_left", "left"), ("rel_right", "right")],
+        # With a motif these ends follow its 5'->3' orientation, so on a '-' motif the
+        # upstream end is the fragment's genomic right end: "left"/"right" would mislead.
+        "cuts_plus": [("rel_left", "upstream" if has_motif else "left")],
+        "cuts_minus": [("rel_right", "downstream" if has_motif else "right")],
+        "cuts_proximal": [("rel_proximal", "proximal")],
+        "cuts_distal": [("rel_distal", "distal")],
+    }[feature]
+    end_cats = [lab for _, lab in cols]
+    ov_cats = ["full", "partial", "none"]
+
     rel_lo, rel_hi = (-up, dn) if flip_x else (float(L) - c, float(R) - c)
     if len(ev) == 0:
-        pts = pd.DataFrame({k: [] for k in ("x", "pos", "frag_len", "end", "motif_overlap")})
+        pts = pd.DataFrame(
+            {
+                "x": pd.Series(dtype=np.float64),
+                "pos": pd.Series(dtype=np.float64),
+                "frag_len": pd.Series(dtype=np.int32),
+                "end": pd.Categorical([], categories=end_cats),
+                "motif_overlap": pd.Categorical([], categories=ov_cats),
+            }
+        )
     else:
-        cols = {
-            "midpoint": [("rel_mid", "midpoint")],
-            "cuts": [("rel_proximal", "proximal"), ("rel_distal", "distal")] if has_motif
-            else [("rel_left", "left"), ("rel_right", "right")],
-            # With a motif these ends follow its 5'->3' orientation, so on a '-' motif the
-            # upstream end is the fragment's genomic right end: "left"/"right" would mislead.
-            "cuts_plus": [("rel_left", "upstream" if has_motif else "left")],
-            "cuts_minus": [("rel_right", "downstream" if has_motif else "right")],
-            "cuts_proximal": [("rel_proximal", "proximal")],
-            "cuts_distal": [("rel_distal", "distal")],
-        }[feature]
         parts = []
         for col, label in cols:
             rel = ev[col].to_numpy(dtype=np.float64)
@@ -319,11 +334,11 @@ def locus_vplot(
                 )
             )
         pts = pd.concat(parts, ignore_index=True)
-        pts["end"] = pd.Categorical(pts["end"], categories=[lab for _, lab in cols])
+        pts["end"] = pd.Categorical(pts["end"], categories=end_cats)
         if not has_motif:
             # Overlap with the whole window says nothing about a motif.
             pts["motif_overlap"] = np.nan
-        pts["motif_overlap"] = pd.Categorical(pts["motif_overlap"], categories=["full", "partial", "none"])
+        pts["motif_overlap"] = pd.Categorical(pts["motif_overlap"], categories=ov_cats)
 
     xlim = (float(L), float(R)) if coords == "genomic" else (float(rel_lo), float(rel_hi))
     return LocusVPlot(
@@ -341,5 +356,5 @@ def locus_vplot(
         motif_overlap=motif_overlap,
         store_n_fragments=store.n_fragments,
         orient=orient,
-        _genome_len_hist=np.bincount(store.lengths()) if store.n_fragments else np.zeros(0, dtype=np.int64),
+        _genome_len_counts=store._length_counts(),
     )

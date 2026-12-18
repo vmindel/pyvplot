@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, overload
 
 import numpy as np
 import pandas as pd
 
 from pyvplot.assays import resolve_len_range
-from pyvplot.extract import HAS_NUMBA, njit
-from pyvplot.store import FragmentStore, load_intervals
+from pyvplot.extract import HAS_NUMBA, njit, prange
+from pyvplot.store import FragmentStore, load_intervals, merge_intervals
 
 
 def _gaussian_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
@@ -31,38 +32,87 @@ def _gaussian_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
         return np.convolve(padded, kernel, mode="valid")
 
 
-@njit(cache=True)
-def _phasogram_kernel(positions: np.ndarray, max_lag: int) -> np.ndarray:
+@njit(parallel=True, cache=True)
+def _phasogram_weighted_kernel(
+    uniq_pos: np.ndarray, weights: np.ndarray, max_lag: int
+) -> np.ndarray:
+    n = uniq_pos.shape[0]
+    if n < 2:
+        return np.zeros(max_lag, dtype=np.int64)
+    n_chunks = 64 if n >= 4096 else 1
+    if n_chunks == 1:
+        hist = np.zeros(max_lag, dtype=np.int64)
+        for i in range(n):
+            pi = uniq_pos[i]
+            wi = weights[i]
+            for j in range(i + 1, n):
+                d = uniq_pos[j] - pi
+                if d > max_lag:
+                    break
+                hist[d - 1] += wi * weights[j]
+        return hist
+    chunk_size = (n + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, max_lag), dtype=np.int64)
+    for c in prange(n_chunks):
+        i_start = c * chunk_size
+        i_end = i_start + chunk_size
+        if i_end > n:
+            i_end = n
+        local = partials[c]
+        for i in range(i_start, i_end):
+            pi = uniq_pos[i]
+            wi = weights[i]
+            for j in range(i + 1, n):
+                d = uniq_pos[j] - pi
+                if d > max_lag:
+                    break
+                local[d - 1] += wi * weights[j]
     hist = np.zeros(max_lag, dtype=np.int64)
-    n = positions.shape[0]
-    for i in range(n):
-        pi = positions[i]
-        for j in range(i + 1, n):
-            d = positions[j] - pi
-            if d > max_lag:
-                break
-            if d >= 1:
-                hist[d - 1] += 1
+    for c in range(n_chunks):
+        for k in range(max_lag):
+            hist[k] += partials[c, k]
     return hist
 
 
-def _phasogram_numpy(positions: np.ndarray, max_lag: int) -> np.ndarray:
+def _phasogram_weighted_numpy(
+    uniq_pos: np.ndarray, weights: np.ndarray, max_lag: int
+) -> np.ndarray:
     hist = np.zeros(max_lag, dtype=np.int64)
-    n = len(positions)
+    n = len(uniq_pos)
     if n < 2:
         return hist
-    # Vectorized shift-and-accumulate up to the max index offset within max_lag
+    w = weights.astype(np.int64, copy=False)
+    unit_weights = bool(np.max(w) == 1)
     k = 1
     while k < n:
-        diffs = positions[k:] - positions[:-k]
-        valid = (diffs >= 1) & (diffs <= max_lag)
+        diffs = uniq_pos[k:] - uniq_pos[:-k]
+        valid = diffs <= max_lag
         if not np.any(valid):
-            if np.all(diffs > max_lag):
-                break
-        else:
+            break
+        if unit_weights:
             hist += np.bincount(diffs[valid] - 1, minlength=max_lag)
+        else:
+            pair_w = w[:-k][valid] * w[k:][valid]
+            hist += np.rint(
+                np.bincount(diffs[valid] - 1, weights=pair_w, minlength=max_lag)
+            ).astype(np.int64)
         k += 1
     return hist
+
+
+def _accumulate_phasogram_positions(
+    pos: np.ndarray, max_lag: int, run_numba: bool
+) -> np.ndarray:
+    if len(pos) < 2:
+        return np.zeros(max_lag, dtype=np.int64)
+    uniq_pos, weights = np.unique(pos, return_counts=True)
+    if len(uniq_pos) < 2:
+        return np.zeros(max_lag, dtype=np.int64)
+    uniq_pos = np.ascontiguousarray(uniq_pos, dtype=np.int64)
+    weights = np.ascontiguousarray(weights, dtype=np.int64)
+    if run_numba:
+        return _phasogram_weighted_kernel(uniq_pos, weights, int(max_lag))
+    return _phasogram_weighted_numpy(uniq_pos, weights, int(max_lag))
 
 
 def insert_size_distribution(
@@ -76,20 +126,21 @@ def insert_size_distribution(
     Returns a `pandas.DataFrame` with columns ``length``, ``count``,
     and (when ``normalize=True``) ``fraction``.
     """
-    lens = store.lengths()
-    if len(lens) == 0:
+    uniq, cnt = store._length_counts()
+    if len(uniq) == 0:
         cols = ["length", "count", "fraction"] if normalize else ["length", "count"]
         return pd.DataFrame(columns=cols)
 
-    lo = int(np.min(lens)) if min_len is None else int(min_len)
-    hi = int(np.max(lens)) if max_len is None else int(max_len)
+    lo = int(uniq[0]) if min_len is None else int(min_len)
+    hi = int(uniq[-1]) if max_len is None else int(max_len)
     if hi < lo:
         cols = ["length", "count", "fraction"] if normalize else ["length", "count"]
         return pd.DataFrame(columns=cols)
 
-    mask = (lens >= lo) & (lens <= hi)
-    sub = lens[mask]
-    counts = np.bincount(sub - lo, minlength=hi - lo + 1).astype(np.int64)
+    counts = np.zeros(hi - lo + 1, dtype=np.int64)
+    mask = (uniq >= lo) & (uniq <= hi)
+    if np.any(mask):
+        counts[uniq[mask] - lo] = cnt[mask]
     lengths = np.arange(lo, hi + 1, dtype=np.int32)
     df = pd.DataFrame({"length": lengths, "count": counts})
     if normalize:
@@ -100,24 +151,6 @@ def insert_size_distribution(
 
 def _load_peaks_df(peaks: Any) -> pd.DataFrame:
     return load_intervals(peaks, what="Peaks")
-
-
-def _merge_sorted_intervals(starts: np.ndarray, ends: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if len(starts) == 0:
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    order = np.argsort(starts, kind="mergesort")
-    s = starts[order]
-    e = ends[order]
-    m_starts = [int(s[0])]
-    m_ends = [int(e[0])]
-    for i in range(1, len(s)):
-        if int(s[i]) <= m_ends[-1]:
-            if int(e[i]) > m_ends[-1]:
-                m_ends[-1] = int(e[i])
-        else:
-            m_starts.append(int(s[i]))
-            m_ends.append(int(e[i]))
-    return np.asarray(m_starts, dtype=np.int64), np.asarray(m_ends, dtype=np.int64)
 
 
 @overload
@@ -169,15 +202,21 @@ def frip(
         return (0.0, per_peak) if return_per_peak else 0.0
 
     in_peaks_total = 0
+    matched_chrom = False
     for chrom, grp in peaks_df.groupby("chrom", sort=False):
         c = str(chrom)
-        if c not in store.starts or len(store.starts[c]) == 0:
+        if c not in store.starts:
+            continue
+        matched_chrom = True
+        if len(store.starts[c]) == 0:
             continue
         fs = store.starts[c].astype(np.int64, copy=False)
         fe = store.ends[c].astype(np.int64, copy=False)
         p_starts = grp["start"].to_numpy(dtype=np.int64)
         p_ends = grp["end"].to_numpy(dtype=np.int64)
-        m_starts, m_ends = _merge_sorted_intervals(p_starts, p_ends)
+        m_starts, m_ends = merge_intervals(p_starts, p_ends)
+        if len(m_starts) == 0:
+            continue
 
         if mode == "midpoint":
             mids = (fs + fe) // 2
@@ -189,7 +228,7 @@ def frip(
                 sorted_mids = np.sort(mids)
                 lo = np.searchsorted(sorted_mids, p_starts, side="left")
                 hi = np.searchsorted(sorted_mids, p_ends, side="left")
-                per_peak[grp.index.to_numpy()] = hi - lo
+                per_peak[grp.index.to_numpy()] = np.maximum(hi - lo, 0)
         else:
             # Overlap with merged intervals: a fragment [fs, fe) overlaps merged [ms, me)
             # iff there exists k with ms[k] < fe and me[k] > fs.
@@ -205,10 +244,22 @@ def frip(
                 for pi_i in range(len(p_starts)):
                     ps = int(p_starts[pi_i])
                     pe = int(p_ends[pi_i])
+                    if pe <= ps:
+                        continue
                     lo = int(np.searchsorted(fs, ps - max_fl, side="left"))
                     hi = int(np.searchsorted(fs, pe, side="left"))
                     if lo < hi:
                         per_peak[orig_idx[pi_i]] = int(np.sum(fe[lo:hi] > ps))
+
+    if not matched_chrom:
+        p_chroms = list(dict.fromkeys(peaks_df["chrom"].astype(str)))
+        s_chroms = list(store.starts.keys())
+        warnings.warn(
+            f"None of the peak chromosomes ({p_chroms[:5]}) match the store ({s_chroms[:5]}); "
+            "returning FRiP = 0.0. Check chromosome naming (e.g. 'chr1' vs '1').",
+            UserWarning,
+            stacklevel=2,
+        )
 
     score = float(in_peaks_total) / float(store.n_fragments)
     return (score, per_peak) if return_per_peak else score
@@ -248,7 +299,7 @@ class PhasogramResult:
     nrl_peak_fit: float | None = None
     nrl_fft: float | None = None
     r_squared: float | None = None
-    peak_positions: np.ndarray = None  # type: ignore[assignment]
+    peak_positions: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
     power_spectrum: tuple[np.ndarray, np.ndarray] | None = None
 
     def __post_init__(self) -> None:
@@ -282,12 +333,6 @@ class PhasogramResult:
         from pyvplot.plotting import plot_phasogram_matplotlib
 
         return plot_phasogram_matplotlib(self, **kwargs)
-
-    def plot_plotnine(self, **kwargs: Any) -> Any:
-        """Render phasogram with ``plotnine``."""
-        from pyvplot.plotting import plot_phasogram_plotnine
-
-        return plot_phasogram_plotnine(self, **kwargs)
 
 
 def _find_local_peaks(signal: np.ndarray, min_distance: int) -> np.ndarray:
@@ -348,15 +393,20 @@ def estimate_nrl(
             "power_spectrum": None,
         }
 
+    # Spacing between consecutive lag points (bp); handles both 1-bp and coarser lag grids
+    lag_step = float(np.median(np.diff(sub_lags))) if len(sub_lags) > 1 else 1.0
+    if lag_step <= 0.0:
+        lag_step = 1.0
+
     # Remove broad background trend via wide Gaussian envelope
-    baseline = _gaussian_1d(sub_sig, sigma=max(40.0, 0.45 * nrl_lo))
+    baseline = _gaussian_1d(sub_sig, sigma=max(40.0, 0.45 * nrl_lo) / lag_step)
     detrended = sub_sig - baseline
 
     # 1. FFT power spectrum estimate (zero-padded for sub-bp frequency resolution)
     n_fft = max(4096, 1 << int(np.ceil(np.log2(len(detrended) * 4))))
     window = np.hanning(len(detrended))
     spec = np.abs(np.fft.rfft(detrended * window, n=n_fft)) ** 2
-    freqs = np.fft.rfftfreq(n_fft, d=1.0)
+    freqs = np.fft.rfftfreq(n_fft, d=lag_step)
     valid_f = (freqs > 0.0) & (1.0 / np.where(freqs > 0.0, freqs, 1.0) >= nrl_lo) & (
         1.0 / np.where(freqs > 0.0, freqs, 1.0) <= nrl_hi
     )
@@ -374,7 +424,7 @@ def estimate_nrl(
             nrl_fft = float(periods[best_idx])
 
     # 2. Peak-spacing linear regression
-    min_dist = max(10, int(0.75 * nrl_lo))
+    min_dist = max(1, int(round(0.75 * nrl_lo / lag_step)))
     peak_idxs = _find_local_peaks(detrended, min_distance=min_dist)
     # Keep positive peaks above background trend
     peak_idxs = peak_idxs[detrended[peak_idxs] > 0.0]
@@ -478,6 +528,7 @@ def phasogram(
     for chrom in target_chroms:
         s = store.starts[chrom]
         e = store.ends[chrom]
+        st = store.strands[chrom] if store.strands is not None else None
         if len(s) < 2:
             continue
         if len_range is not None:
@@ -485,24 +536,34 @@ def phasogram(
             mask = (fl >= len_range[0]) & (fl <= len_range[1])
             s = s[mask]
             e = e[mask]
+            if st is not None:
+                st = st[mask]
             if len(s) < 2:
                 continue
 
         if mode == "midpoint":
             pos = np.sort((s.astype(np.int64) + e.astype(np.int64)) // 2)
-        elif mode == "start":
-            pos = s.astype(np.int64, copy=False)
+            if max_positions_per_chrom is not None and len(pos) > max_positions_per_chrom:
+                pos = pos[:max_positions_per_chrom]
+            total_hist += _accumulate_phasogram_positions(pos, max_lag, run_numba)
         else:
-            pos = np.sort(e.astype(np.int64, copy=False))
-
-        if max_positions_per_chrom is not None and len(pos) > max_positions_per_chrom:
-            pos = pos[:max_positions_per_chrom]
-
-        pos = np.ascontiguousarray(pos, dtype=np.int64)
-        if run_numba:
-            total_hist += _phasogram_kernel(pos, int(max_lag))
-        else:
-            total_hist += _phasogram_numpy(pos, int(max_lag))
+            raw_pos = s.astype(np.int64, copy=False) if mode == "start" else e.astype(np.int64, copy=False)
+            if st is not None:
+                # Same-strand phasing on stranded stores (e.g., ChIP-exo / single-end)
+                if mode == "end":
+                    order = np.argsort(raw_pos, kind="mergesort")
+                    raw_pos = raw_pos[order]
+                    st = st[order]
+                if max_positions_per_chrom is not None and len(raw_pos) > max_positions_per_chrom:
+                    raw_pos = raw_pos[:max_positions_per_chrom]
+                    st = st[:max_positions_per_chrom]
+                total_hist += _accumulate_phasogram_positions(raw_pos[st >= 0], max_lag, run_numba)
+                total_hist += _accumulate_phasogram_positions(raw_pos[st < 0], max_lag, run_numba)
+            else:
+                pos = raw_pos if mode == "start" else np.sort(raw_pos)
+                if max_positions_per_chrom is not None and len(pos) > max_positions_per_chrom:
+                    pos = pos[:max_positions_per_chrom]
+                total_hist += _accumulate_phasogram_positions(pos, max_lag, run_numba)
 
     lags = np.arange(1, max_lag + 1, dtype=np.int32)
     smoothed = _gaussian_1d(total_hist.astype(np.float64), sigma=smooth_sigma)
@@ -529,22 +590,38 @@ def phasogram(
 
 def qc_summary(store: FragmentStore, peaks: Any = None) -> dict[str, Any]:
     """Compute a summary QC dictionary for a [`FragmentStore`][pyvplot.FragmentStore]."""
-    lens = store.lengths()
+    uniq, cnt = store._length_counts()
+    if len(uniq) > 0:
+        total = int(np.sum(cnt))
+        mean_length = float(np.sum(uniq.astype(np.float64) * cnt.astype(np.float64)) / float(total))
+        cdf = np.cumsum(cnt)
+        idx_lo = int(np.searchsorted(cdf, (total - 1) // 2 + 1, side="left"))
+        idx_hi = int(np.searchsorted(cdf, total // 2 + 1, side="left"))
+        median_length = 0.5 * float(uniq[idx_lo] + uniq[idx_hi])
+        min_length = int(uniq[0])
+        max_length = int(uniq[-1])
+    else:
+        mean_length = 0.0
+        median_length = 0.0
+        min_length = 0
+        max_length = 0
+
     summary: dict[str, Any] = {
         "assay": store.assay.name,
         "n_fragments": store.n_fragments,
         "n_chroms": len(store.starts),
-        "mean_length": float(np.mean(lens)) if len(lens) > 0 else 0.0,
-        "median_length": float(np.median(lens)) if len(lens) > 0 else 0.0,
-        "min_length": int(np.min(lens)) if len(lens) > 0 else 0,
-        "max_length": int(np.max(lens)) if len(lens) > 0 else 0,
+        "mean_length": mean_length,
+        "median_length": median_length,
+        "min_length": min_length,
+        "max_length": max_length,
     }
 
     band_fractions: dict[str, float] = {}
-    if len(lens) > 0:
-        n_total = float(len(lens))
+    if len(uniq) > 0:
+        n_total = float(store.n_fragments)
         for band_name, (lo, hi) in store.assay.size_bins.items():
-            band_fractions[band_name] = float(np.sum((lens >= lo) & (lens <= hi))) / n_total
+            in_band = (uniq >= lo) & (uniq <= hi)
+            band_fractions[band_name] = float(np.sum(cnt[in_band])) / n_total
     else:
         for band_name in store.assay.size_bins:
             band_fractions[band_name] = 0.0

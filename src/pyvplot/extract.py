@@ -264,11 +264,25 @@ def normalize_anchors(anchors: Any) -> NormalizedAnchors:
     if "start" in col_map and "end" in col_map:
         starts_a = np.ascontiguousarray(df[col_map["start"]].to_numpy(dtype=np.float64))
         ends_a = np.ascontiguousarray(df[col_map["end"]].to_numpy(dtype=np.float64))
+        if not (np.all(np.isfinite(starts_a)) and np.all(np.isfinite(ends_a))):
+            raise ValueError("Anchors contain NaN or infinite values in 'start'/'end'.")
         if np.any(ends_a < starts_a):
             raise ValueError("Anchors have end < start; intervals must be [start, end).")
 
     if center_col is not None:
         centers = df[center_col].to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(centers)):
+            raise ValueError(f"Anchors contain NaN or infinite values in {center_col!r}.")
+        if starts_a is not None and ends_a is not None:
+            outside = (centers < starts_a) | (centers > ends_a)
+            if np.any(outside):
+                warnings.warn(
+                    f"{int(outside.sum())} of {len(centers)} anchors have {center_col!r} outside "
+                    "[start, end]. Note that MACS narrowPeak 'summit'/'peak' columns are often "
+                    "offsets relative to 'start' rather than genomic coordinates.",
+                    UserWarning,
+                    stacklevel=2,
+                )
     elif starts_a is not None and ends_a is not None:
         centers = 0.5 * (starts_a + ends_a)
     else:
@@ -420,7 +434,6 @@ def _vplot_range_kernel(
     overlap_code: int,
     out_grid: np.ndarray,
 ) -> None:
-    inv_pos_bin = 1.0 / pos_bin
     for i in range(start_idx, end_idx):
         c = centers[i]
         a_st = anchor_strands[i]
@@ -451,14 +464,14 @@ def _vplot_range_kernel(
             if feature_code == FEATURE_MIDPOINT:
                 mid = 0.5 * (s + e)
                 rel = (mid - c) if a_st >= 0 else (c - mid)
-                pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                pi = int(math.floor((rel + upstream) / pos_bin))
                 if 0 <= pi < n_pos:
                     out_grid[li, pi] += 1.0
 
             elif feature_code == FEATURE_CUTS:
                 if has_strands:
                     rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                    pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                    pi = int(math.floor((rel + upstream) / pos_bin))
                     if 0 <= pi < n_pos:
                         out_grid[li, pi] += 1.0
                 else:
@@ -468,10 +481,10 @@ def _vplot_range_kernel(
                     else:
                         rel1 = c - e
                         rel2 = c - s
-                    pi1 = int(math.floor((rel1 + upstream) * inv_pos_bin))
+                    pi1 = int(math.floor((rel1 + upstream) / pos_bin))
                     if 0 <= pi1 < n_pos:
                         out_grid[li, pi1] += 1.0
-                    pi2 = int(math.floor((rel2 + upstream) * inv_pos_bin))
+                    pi2 = int(math.floor((rel2 + upstream) / pos_bin))
                     if 0 <= pi2 < n_pos:
                         out_grid[li, pi2] += 1.0
 
@@ -479,12 +492,12 @@ def _vplot_range_kernel(
                 if has_strands:
                     if frag_strands[j] * a_st > 0:
                         rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                        pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                        pi = int(math.floor((rel + upstream) / pos_bin))
                         if 0 <= pi < n_pos:
                             out_grid[li, pi] += 1.0
                 else:
                     rel = (s - c) if a_st >= 0 else (c - e)
-                    pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                    pi = int(math.floor((rel + upstream) / pos_bin))
                     if 0 <= pi < n_pos:
                         out_grid[li, pi] += 1.0
 
@@ -492,12 +505,12 @@ def _vplot_range_kernel(
                 if has_strands:
                     if frag_strands[j] * a_st < 0:
                         rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                        pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                        pi = int(math.floor((rel + upstream) / pos_bin))
                         if 0 <= pi < n_pos:
                             out_grid[li, pi] += 1.0
                 else:
                     rel = (e - c) if a_st >= 0 else (c - s)
-                    pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                    pi = int(math.floor((rel + upstream) / pos_bin))
                     if 0 <= pi < n_pos:
                         out_grid[li, pi] += 1.0
 
@@ -510,7 +523,7 @@ def _vplot_range_kernel(
                     rel = r_l if left_near else r_r
                 else:
                     rel = r_r if left_near else r_l
-                pi = int(math.floor((rel + upstream) * inv_pos_bin))
+                pi = int(math.floor((rel + upstream) / pos_bin))
                 if 0 <= pi < n_pos:
                     out_grid[li, pi] += 1.0
 
@@ -606,7 +619,6 @@ def _matrix_parallel_kernel(
     overlap_code: int,
     out_matrix: np.ndarray,
 ) -> None:
-    inv_bin = 1.0 / bin_size
     n_local = centers.shape[0]
     for i in prange(n_local):
         row = anchor_out_rows[i]
@@ -636,7 +648,7 @@ def _matrix_parallel_kernel(
             if feature_code == FEATURE_MIDPOINT:
                 mid = 0.5 * (s + e)
                 rel = (mid - c) if a_st >= 0 else (c - mid)
-                bi = int(math.floor((rel + upstream) * inv_bin))
+                bi = int(math.floor((rel + upstream) / bin_size))
                 if 0 <= bi < n_bins:
                     out_matrix[row, bi] += 1.0
 
@@ -646,7 +658,7 @@ def _matrix_parallel_kernel(
                     # leading edge in anchor orientation: s on '+' anchors, s + 1 on '-' anchors,
                     # so a '-' anchor mirrors a '+' one exactly (base x <-> base 2c - 1 - x).
                     rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                    bi = int(math.floor((rel + upstream) * inv_bin))
+                    bi = int(math.floor((rel + upstream) / bin_size))
                     if 0 <= bi < n_bins:
                         out_matrix[row, bi] += 1.0
                 else:
@@ -656,10 +668,10 @@ def _matrix_parallel_kernel(
                     else:
                         rel1 = c - e
                         rel2 = c - s
-                    bi1 = int(math.floor((rel1 + upstream) * inv_bin))
+                    bi1 = int(math.floor((rel1 + upstream) / bin_size))
                     if 0 <= bi1 < n_bins:
                         out_matrix[row, bi1] += 1.0
-                    bi2 = int(math.floor((rel2 + upstream) * inv_bin))
+                    bi2 = int(math.floor((rel2 + upstream) / bin_size))
                     if 0 <= bi2 < n_bins:
                         out_matrix[row, bi2] += 1.0
 
@@ -667,12 +679,12 @@ def _matrix_parallel_kernel(
                 if has_strands:
                     if frag_strands[j] * a_st > 0:
                         rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                        bi = int(math.floor((rel + upstream) * inv_bin))
+                        bi = int(math.floor((rel + upstream) / bin_size))
                         if 0 <= bi < n_bins:
                             out_matrix[row, bi] += 1.0
                 else:
                     rel = (s - c) if a_st >= 0 else (c - e)
-                    bi = int(math.floor((rel + upstream) * inv_bin))
+                    bi = int(math.floor((rel + upstream) / bin_size))
                     if 0 <= bi < n_bins:
                         out_matrix[row, bi] += 1.0
 
@@ -680,12 +692,12 @@ def _matrix_parallel_kernel(
                 if has_strands:
                     if frag_strands[j] * a_st < 0:
                         rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                        bi = int(math.floor((rel + upstream) * inv_bin))
+                        bi = int(math.floor((rel + upstream) / bin_size))
                         if 0 <= bi < n_bins:
                             out_matrix[row, bi] += 1.0
                 else:
                     rel = (e - c) if a_st >= 0 else (c - s)
-                    bi = int(math.floor((rel + upstream) * inv_bin))
+                    bi = int(math.floor((rel + upstream) / bin_size))
                     if 0 <= bi < n_bins:
                         out_matrix[row, bi] += 1.0
 
@@ -697,7 +709,7 @@ def _matrix_parallel_kernel(
                     rel = r_l if left_near else r_r
                 else:
                     rel = r_r if left_near else r_l
-                bi = int(math.floor((rel + upstream) * inv_bin))
+                bi = int(math.floor((rel + upstream) / bin_size))
                 if 0 <= bi < n_bins:
                     out_matrix[row, bi] += 1.0
 
@@ -711,8 +723,8 @@ def _matrix_parallel_kernel(
                 c_start = r_start if r_start > -upstream else -upstream
                 c_end = r_end if r_end < downstream else downstream
                 if c_end > c_start:
-                    b0 = int(math.floor((c_start + upstream) * inv_bin))
-                    b1 = int(math.ceil((c_end + upstream) * inv_bin)) - 1
+                    b0 = int(math.floor((c_start + upstream) / bin_size))
+                    b1 = int(math.ceil((c_end + upstream) / bin_size)) - 1
                     if b0 < 0:
                         b0 = 0
                     if b1 >= n_bins:
@@ -723,7 +735,89 @@ def _matrix_parallel_kernel(
                         ov_lo = c_start if c_start > bin_lo else bin_lo
                         ov_hi = c_end if c_end < bin_hi else bin_hi
                         if ov_hi > ov_lo:
-                            out_matrix[row, b] += (ov_hi - ov_lo) * inv_bin
+                            out_matrix[row, b] += (ov_hi - ov_lo) / bin_size
+
+
+@njit(parallel=True, cache=True)
+def _matrix_pair_parallel_kernel(
+    frag_starts: np.ndarray,
+    frag_ends: np.ndarray,
+    frag_strands: np.ndarray,
+    has_strands: bool,
+    max_frag_len: int,
+    centers: np.ndarray,
+    anchor_strands: np.ndarray,
+    anchor_out_rows: np.ndarray,
+    upstream: float,
+    downstream: float,
+    bin_size: float,
+    n_bins: int,
+    min_len: int,
+    max_len: int,
+    pair_mode: int,  # 0 = (cuts_plus, cuts_minus), 1 = (cuts_proximal, cuts_distal)
+    motif_lo: np.ndarray,
+    motif_hi: np.ndarray,
+    overlap_code: int,
+    out_a: np.ndarray,
+    out_b: np.ndarray,
+) -> None:
+    n_local = centers.shape[0]
+    for i in prange(n_local):
+        row = anchor_out_rows[i]
+        c = centers[i]
+        a_st = anchor_strands[i]
+        if a_st >= 0:
+            g_lo = c - upstream
+            g_hi = c + downstream
+        else:
+            g_lo = c - downstream
+            g_hi = c + upstream
+
+        lo_val = int(math.floor(g_lo)) - max_frag_len - 1
+        hi_val = int(math.ceil(g_hi)) + 1
+        lo = _lower_bound_int32(frag_starts, lo_val)
+        hi = _upper_bound_int32(frag_starts, hi_val)
+
+        for j in range(lo, hi):
+            s = frag_starts[j]
+            e = frag_ends[j]
+            fl = e - s
+            if fl < min_len or fl > max_len:
+                continue
+            if overlap_code != OVERLAP_OFF and not _overlap_ok(s, e, motif_lo[i], motif_hi[i], overlap_code):
+                continue
+
+            if pair_mode == 0:
+                if has_strands:
+                    rel = (s - c) if a_st >= 0 else (c - s - 1.0)
+                    bi = int(math.floor((rel + upstream) / bin_size))
+                    if 0 <= bi < n_bins:
+                        st_prod = frag_strands[j] * a_st
+                        if st_prod > 0:
+                            out_a[row, bi] += 1.0
+                        elif st_prod < 0:
+                            out_b[row, bi] += 1.0
+                else:
+                    rel_a = (s - c) if a_st >= 0 else (c - e)
+                    rel_b = (e - c) if a_st >= 0 else (c - s)
+                    bi_a = int(math.floor((rel_a + upstream) / bin_size))
+                    if 0 <= bi_a < n_bins:
+                        out_a[row, bi_a] += 1.0
+                    bi_b = int(math.floor((rel_b + upstream) / bin_size))
+                    if 0 <= bi_b < n_bins:
+                        out_b[row, bi_b] += 1.0
+            else:
+                r_l = (s - c) if a_st >= 0 else (c - e)
+                r_r = (e - c) if a_st >= 0 else (c - s)
+                left_near = r_l + r_r >= 0
+                rel_a = r_l if left_near else r_r
+                rel_b = r_r if left_near else r_l
+                bi_a = int(math.floor((rel_a + upstream) / bin_size))
+                if 0 <= bi_a < n_bins:
+                    out_a[row, bi_a] += 1.0
+                bi_b = int(math.floor((rel_b + upstream) / bin_size))
+                if 0 <= bi_b < n_bins:
+                    out_b[row, bi_b] += 1.0
 
 
 # ----------------------------------------------------------------------
@@ -769,7 +863,6 @@ def _vplot_chrom_numpy(
     lo_idxs = np.searchsorted(frag_starts, np.floor(g_lo).astype(np.int64) - max_frag_len - 1, side="left")
     hi_idxs = np.searchsorted(frag_starts, np.ceil(g_hi).astype(np.int64) + 1, side="right")
 
-    inv_pos_bin = 1.0 / pos_bin
     has_strands = frag_strands is not None
 
     for i in range(len(centers)):
@@ -797,7 +890,7 @@ def _vplot_chrom_numpy(
         if feature_code == FEATURE_MIDPOINT:
             mid = 0.5 * (s + e)
             rel = (mid - c) if a_st >= 0 else (c - mid)
-            pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+            pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
             ok = (pi >= 0) & (pi < n_pos)
             if np.any(ok):
                 np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
@@ -805,7 +898,7 @@ def _vplot_chrom_numpy(
         elif feature_code == FEATURE_CUTS:
             if has_strands:
                 rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                 ok = (pi >= 0) & (pi < n_pos)
                 if np.any(ok):
                     np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
@@ -813,7 +906,7 @@ def _vplot_chrom_numpy(
                 rel1 = (s - c) if a_st >= 0 else (c - e)
                 rel2 = (e - c) if a_st >= 0 else (c - s)
                 for rel in (rel1, rel2):
-                    pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                    pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                     ok = (pi >= 0) & (pi < n_pos)
                     if np.any(ok):
                         np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
@@ -823,13 +916,13 @@ def _vplot_chrom_numpy(
                 mask = (fst * a_st) > 0
                 if np.any(mask):
                     rel = (s[mask] - c) if a_st >= 0 else (c - s[mask] - 1.0)
-                    pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                    pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                     ok = (pi >= 0) & (pi < n_pos)
                     if np.any(ok):
                         np.add.at(out_grid, (li[mask][ok], pi[ok]), 1.0)
             else:
                 rel = (s - c) if a_st >= 0 else (c - e)
-                pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                 ok = (pi >= 0) & (pi < n_pos)
                 if np.any(ok):
                     np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
@@ -839,20 +932,20 @@ def _vplot_chrom_numpy(
                 mask = (fst * a_st) < 0
                 if np.any(mask):
                     rel = (s[mask] - c) if a_st >= 0 else (c - s[mask] - 1.0)
-                    pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                    pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                     ok = (pi >= 0) & (pi < n_pos)
                     if np.any(ok):
                         np.add.at(out_grid, (li[mask][ok], pi[ok]), 1.0)
             else:
                 rel = (e - c) if a_st >= 0 else (c - s)
-                pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+                pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
                 ok = (pi >= 0) & (pi < n_pos)
                 if np.any(ok):
                     np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
 
         elif feature_code in (FEATURE_CUTS_PROXIMAL, FEATURE_CUTS_DISTAL):
             rel = _proximal_distal_rel(s, e, c, a_st, feature_code)
-            pi = np.floor((rel + upstream) * inv_pos_bin).astype(np.int64)
+            pi = np.floor((rel + upstream) / pos_bin).astype(np.int64)
             ok = (pi >= 0) & (pi < n_pos)
             if np.any(ok):
                 np.add.at(out_grid, (li[ok], pi[ok]), 1.0)
@@ -883,7 +976,6 @@ def _matrix_chrom_numpy(
     lo_idxs = np.searchsorted(frag_starts, np.floor(g_lo).astype(np.int64) - max_frag_len - 1, side="left")
     hi_idxs = np.searchsorted(frag_starts, np.ceil(g_hi).astype(np.int64) + 1, side="right")
 
-    inv_bin = 1.0 / bin_size
     has_strands = frag_strands is not None
 
     for i in range(len(centers)):
@@ -909,7 +1001,7 @@ def _matrix_chrom_numpy(
         if feature_code == FEATURE_MIDPOINT:
             mid = 0.5 * (s + e)
             rel = (mid - c) if a_st >= 0 else (c - mid)
-            bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+            bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
             ok = (bi >= 0) & (bi < n_bins)
             if np.any(ok):
                 np.add.at(out_matrix[row], bi[ok], 1.0)
@@ -917,7 +1009,7 @@ def _matrix_chrom_numpy(
         elif feature_code == FEATURE_CUTS:
             if has_strands:
                 rel = (s - c) if a_st >= 0 else (c - s - 1.0)
-                bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                 ok = (bi >= 0) & (bi < n_bins)
                 if np.any(ok):
                     np.add.at(out_matrix[row], bi[ok], 1.0)
@@ -925,7 +1017,7 @@ def _matrix_chrom_numpy(
                 rel1 = (s - c) if a_st >= 0 else (c - e)
                 rel2 = (e - c) if a_st >= 0 else (c - s)
                 for rel in (rel1, rel2):
-                    bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                    bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                     ok = (bi >= 0) & (bi < n_bins)
                     if np.any(ok):
                         np.add.at(out_matrix[row], bi[ok], 1.0)
@@ -935,13 +1027,13 @@ def _matrix_chrom_numpy(
                 mask = (fst * a_st) > 0
                 if np.any(mask):
                     rel = (s[mask] - c) if a_st >= 0 else (c - s[mask] - 1.0)
-                    bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                    bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                     ok = (bi >= 0) & (bi < n_bins)
                     if np.any(ok):
                         np.add.at(out_matrix[row], bi[ok], 1.0)
             else:
                 rel = (s - c) if a_st >= 0 else (c - e)
-                bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                 ok = (bi >= 0) & (bi < n_bins)
                 if np.any(ok):
                     np.add.at(out_matrix[row], bi[ok], 1.0)
@@ -951,20 +1043,20 @@ def _matrix_chrom_numpy(
                 mask = (fst * a_st) < 0
                 if np.any(mask):
                     rel = (s[mask] - c) if a_st >= 0 else (c - s[mask] - 1.0)
-                    bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                    bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                     ok = (bi >= 0) & (bi < n_bins)
                     if np.any(ok):
                         np.add.at(out_matrix[row], bi[ok], 1.0)
             else:
                 rel = (e - c) if a_st >= 0 else (c - s)
-                bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+                bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
                 ok = (bi >= 0) & (bi < n_bins)
                 if np.any(ok):
                     np.add.at(out_matrix[row], bi[ok], 1.0)
 
         elif feature_code in (FEATURE_CUTS_PROXIMAL, FEATURE_CUTS_DISTAL):
             rel = _proximal_distal_rel(s, e, c, a_st, feature_code)
-            bi = np.floor((rel + upstream) * inv_bin).astype(np.int64)
+            bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
             ok = (bi >= 0) & (bi < n_bins)
             if np.any(ok):
                 np.add.at(out_matrix[row], bi[ok], 1.0)
@@ -979,8 +1071,8 @@ def _matrix_chrom_numpy(
                 continue
             cs = c_start[ov_mask]
             ce = c_end[ov_mask]
-            b0s = np.maximum(0, np.floor((cs + upstream) * inv_bin).astype(np.int64))
-            b1s = np.minimum(n_bins - 1, np.ceil((ce + upstream) * inv_bin).astype(np.int64) - 1)
+            b0s = np.maximum(0, np.floor((cs + upstream) / bin_size).astype(np.int64))
+            b1s = np.minimum(n_bins - 1, np.ceil((ce + upstream) / bin_size).astype(np.int64) - 1)
             for k in range(len(cs)):
                 b0 = int(b0s[k])
                 b1 = int(b1s[k])
@@ -991,7 +1083,94 @@ def _matrix_chrom_numpy(
                     bin_hi = bin_lo + bin_size
                     ov = min(hi_k, bin_hi) - max(lo_k, bin_lo)
                     if ov > 0.0:
-                        out_matrix[row, b] += ov * inv_bin
+                        out_matrix[row, b] += ov / bin_size
+
+
+def _matrix_pair_chrom_numpy(
+    frag_starts: np.ndarray,
+    frag_ends: np.ndarray,
+    frag_strands: np.ndarray | None,
+    max_frag_len: int,
+    centers: np.ndarray,
+    anchor_strands: np.ndarray,
+    anchor_out_rows: np.ndarray,
+    upstream: float,
+    downstream: float,
+    bin_size: float,
+    n_bins: int,
+    min_len: int,
+    max_len: int,
+    pair_mode: int,
+    motif_lo: np.ndarray,
+    motif_hi: np.ndarray,
+    overlap_code: int,
+    out_a: np.ndarray,
+    out_b: np.ndarray,
+) -> None:
+    g_lo = np.where(anchor_strands >= 0, centers - upstream, centers - downstream)
+    g_hi = np.where(anchor_strands >= 0, centers + downstream, centers + upstream)
+    lo_idxs = np.searchsorted(frag_starts, np.floor(g_lo).astype(np.int64) - max_frag_len - 1, side="left")
+    hi_idxs = np.searchsorted(frag_starts, np.ceil(g_hi).astype(np.int64) + 1, side="right")
+    has_strands = frag_strands is not None
+
+    for i in range(len(centers)):
+        lo = int(lo_idxs[i])
+        hi = int(hi_idxs[i])
+        if lo >= hi:
+            continue
+        fl = frag_ends[lo:hi] - frag_starts[lo:hi]
+        valid_len = (fl >= min_len) & (fl <= max_len)
+        ov = _overlap_mask(frag_starts[lo:hi], frag_ends[lo:hi], float(motif_lo[i]), float(motif_hi[i]), overlap_code)
+        if ov is not None:
+            valid_len &= ov
+        if not np.any(valid_len):
+            continue
+        s = frag_starts[lo:hi][valid_len].astype(np.float64)
+        e = frag_ends[lo:hi][valid_len].astype(np.float64)
+        fst = frag_strands[lo:hi][valid_len] if has_strands and frag_strands is not None else None
+        row = int(anchor_out_rows[i])
+        c = float(centers[i])
+        a_st = int(anchor_strands[i])
+
+        if pair_mode == 0:
+            if has_strands and fst is not None:
+                rel = (s - c) if a_st >= 0 else (c - s - 1.0)
+                bi = np.floor((rel + upstream) / bin_size).astype(np.int64)
+                ok = (bi >= 0) & (bi < n_bins)
+                if np.any(ok):
+                    st_prod = fst[ok] * a_st
+                    bi_ok = bi[ok]
+                    m_p = st_prod > 0
+                    if np.any(m_p):
+                        np.add.at(out_a[row], bi_ok[m_p], 1.0)
+                    m_m = st_prod < 0
+                    if np.any(m_m):
+                        np.add.at(out_b[row], bi_ok[m_m], 1.0)
+            else:
+                rel_a = (s - c) if a_st >= 0 else (c - e)
+                rel_b = (e - c) if a_st >= 0 else (c - s)
+                bi_a = np.floor((rel_a + upstream) / bin_size).astype(np.int64)
+                ok_a = (bi_a >= 0) & (bi_a < n_bins)
+                if np.any(ok_a):
+                    np.add.at(out_a[row], bi_a[ok_a], 1.0)
+                bi_b = np.floor((rel_b + upstream) / bin_size).astype(np.int64)
+                ok_b = (bi_b >= 0) & (bi_b < n_bins)
+                if np.any(ok_b):
+                    np.add.at(out_b[row], bi_b[ok_b], 1.0)
+        else:
+            r_l = (s - c) if a_st >= 0 else (c - e)
+            r_r = (e - c) if a_st >= 0 else (c - s)
+            left_near = (r_l + r_r) >= 0
+            rel_a = np.where(left_near, r_l, r_r)
+            rel_b = np.where(left_near, r_r, r_l)
+            bi_a = np.floor((rel_a + upstream) / bin_size).astype(np.int64)
+            ok_a = (bi_a >= 0) & (bi_a < n_bins)
+            if np.any(ok_a):
+                np.add.at(out_a[row], bi_a[ok_a], 1.0)
+            bi_b = np.floor((rel_b + upstream) / bin_size).astype(np.int64)
+            ok_b = (bi_b >= 0) & (bi_b < n_bins)
+            if np.any(ok_b):
+                np.add.at(out_b[row], bi_b[ok_b], 1.0)
 
 
 # ----------------------------------------------------------------------
@@ -1248,6 +1427,116 @@ def accumulate_matrix(
             )
 
     return out, norm
+
+
+def accumulate_matrix_pair(
+    store: FragmentStore,
+    anchors: Any,
+    upstream: int,
+    downstream: int,
+    bin_size: int = 1,
+    split_by: str = "strand",
+    len_range: tuple[int, int] | None = None,
+    use_numba: bool | None = None,
+    motif_overlap: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, NormalizedAnchors]:
+    """Single-pass extraction of paired cut matrices: ``(cuts_plus, cuts_minus)`` or ``(cuts_proximal, cuts_distal)``."""
+    if bin_size <= 0:
+        raise ValueError("`bin_size` must be a positive integer.")
+    total_span = upstream + downstream
+    if total_span <= 0 or total_span % bin_size != 0:
+        raise ValueError(
+            f"Total window ({upstream} + {downstream} = {total_span}) must be a positive multiple of bin_size ({bin_size})."
+        )
+    if split_by not in {"strand", "proximity"}:
+        raise ValueError(f"Invalid split_by {split_by!r}; expected 'strand' or 'proximity'.")
+
+    pair_mode = 0 if split_by == "strand" else 1
+    fcode = FEATURE_CUTS_PLUS if pair_mode == 0 else FEATURE_CUTS_PROXIMAL
+    ocode = motif_overlap_to_code(motif_overlap)
+    _check_stranded_support(store, fcode, ocode)
+    norm = normalize_anchors(anchors)
+    n_bins = total_span // bin_size
+    out_a = np.zeros((norm.n_anchors, n_bins), dtype=np.float64)
+    out_b = np.zeros((norm.n_anchors, n_bins), dtype=np.float64)
+
+    if norm.n_anchors == 0 or store.n_fragments == 0:
+        return out_a, out_b, norm
+    _warn_missing_chroms(store, norm)
+
+    if len_range is None:
+        min_len = 0
+        max_len = 2_147_483_647
+    else:
+        min_len, max_len = int(len_range[0]), int(len_range[1])
+        if min_len > max_len:
+            raise ValueError(f"Invalid len_range {len_range!r}: min_len > max_len.")
+
+    run_numba = HAS_NUMBA if use_numba is None else bool(use_numba and HAS_NUMBA)
+    empty_strands = np.empty(0, dtype=np.int8)
+    m_lo_all, m_hi_all = norm.motif_intervals()
+
+    for chrom, idxs in norm.chrom_groups.items():
+        if chrom not in store.starts or len(store.starts[chrom]) == 0:
+            continue
+        f_starts = store.starts[chrom]
+        f_ends = store.ends[chrom]
+        has_strands = store.strands is not None
+        f_strands = store.strands[chrom] if store.strands is not None else empty_strands
+        m_len = store.max_len[chrom]
+
+        c_centers = np.ascontiguousarray(norm.centers[idxs], dtype=np.float64)
+        c_strands = np.ascontiguousarray(norm.strands[idxs], dtype=np.int8)
+        c_mlo = np.ascontiguousarray(m_lo_all[idxs], dtype=np.float64)
+        c_mhi = np.ascontiguousarray(m_hi_all[idxs], dtype=np.float64)
+
+        if run_numba:
+            _matrix_pair_parallel_kernel(
+                f_starts,
+                f_ends,
+                f_strands,
+                has_strands,
+                m_len,
+                c_centers,
+                c_strands,
+                idxs,
+                float(upstream),
+                float(downstream),
+                float(bin_size),
+                n_bins,
+                min_len,
+                max_len,
+                pair_mode,
+                c_mlo,
+                c_mhi,
+                ocode,
+                out_a,
+                out_b,
+            )
+        else:
+            _matrix_pair_chrom_numpy(
+                f_starts,
+                f_ends,
+                store.strands[chrom] if store.strands is not None else None,
+                m_len,
+                c_centers,
+                c_strands,
+                idxs,
+                float(upstream),
+                float(downstream),
+                float(bin_size),
+                n_bins,
+                min_len,
+                max_len,
+                pair_mode,
+                c_mlo,
+                c_mhi,
+                ocode,
+                out_a,
+                out_b,
+            )
+
+    return out_a, out_b, norm
 
 
 def extract_events(

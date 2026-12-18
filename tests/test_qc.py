@@ -125,3 +125,63 @@ def test_frip_per_peak_with_non_default_index(mode: str):
     # same answer as the unfiltered frame restricted to those rows
     _, full = frip(store, peaks, mode=mode, return_per_peak=True)
     assert full[1:].tolist() == per_peak.tolist()
+
+
+def test_frip_zero_width_peak_and_chrom_mismatch_warning():
+    store = FragmentStore(
+        starts={"chr1": np.array([100, 300], dtype=np.int32)},
+        ends={"chr1": np.array([200, 400], dtype=np.int32)},
+        assay="chec",
+    )
+    # Zero-width peak [150, 150) must NOT match spanning fragment [100, 200)
+    zero_peaks = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [150]})
+    score, pp = frip(store, zero_peaks, mode="overlap", return_per_peak=True)
+    assert score == 0.0 and pp.tolist() == [0]
+
+    # Mismatched chromosome naming warns clearly
+    with pytest.warns(UserWarning, match="chromosome naming"):
+        assert frip(store, pd.DataFrame({"chrom": ["1"], "start": [0], "end": [500]})) == 0.0
+
+
+def test_phasogram_duplicates_stranded_and_non_unit_nrl_step():
+    from pyvplot.qc import estimate_nrl
+
+    # Heavy duplicate pileup: compare Numba and NumPy weighted kernels against brute force
+    pos = np.array([100, 100, 100, 105, 105, 120, 120, 120, 120, 200], dtype=np.int32)
+    store = FragmentStore({"chr1": pos}, {"chr1": pos + 50}, assay="mnase")
+    brute = np.zeros(150, dtype=np.int64)
+    for i in range(len(pos)):
+        for j in range(i + 1, len(pos)):
+            d = int(pos[j] - pos[i])
+            if 1 <= d <= 150:
+                brute[d - 1] += 1
+    res_nb = phasogram(store, max_lag=150, mode="start", use_numba=True)
+    res_np = phasogram(store, max_lag=150, mode="start", use_numba=False)
+    np.testing.assert_array_equal(res_nb.counts, brute)
+    np.testing.assert_array_equal(res_np.counts, brute)
+
+    # Stranded store with mode='start' pairs same-strand cuts only (+ with +, - with -)
+    st_store = FragmentStore(
+        starts={"chr1": np.array([100, 110, 130, 150], dtype=np.int32)},
+        ends={"chr1": np.array([101, 111, 131, 151], dtype=np.int32)},
+        strands={"chr1": np.array([1, -1, 1, -1], dtype=np.int8)},
+        assay="chip_exo",
+    )
+    ph_st = phasogram(st_store, max_lag=100, mode="start")
+    # + pair: 130 - 100 = 30; - pair: 150 - 110 = 40; cross-strand lags (10, 20, 50) excluded
+    assert ph_st.counts[29] == 1 and ph_st.counts[39] == 1 and int(ph_st.counts.sum()) == 2
+
+    # estimate_nrl respects non-unit lag step (e.g., 2-bp binned lags)
+    lags2 = np.arange(2, 900, 2, dtype=np.float64)
+    sig2 = 100.0 + 40.0 * np.cos(2.0 * np.pi * lags2 / 180.0)
+    info = estimate_nrl(lags2, sig2, min_lag=120, max_lag=850)
+    assert info["nrl"] is not None and abs(info["nrl"] - 180.0) <= 3.0
+
+    # qc_summary exact median on even and odd counts matches np.median
+    for lens in ([40, 60, 150], [40, 60, 100, 150], [50, 50, 50, 200]):
+        s = np.arange(len(lens), dtype=np.int32) * 10
+        st = FragmentStore({"chr1": s}, {"chr1": s + np.asarray(lens, dtype=np.int32)}, assay="chec")
+        q = qc_summary(st)
+        assert q["median_length"] == pytest.approx(float(np.median(lens)))
+        assert q["mean_length"] == pytest.approx(float(np.mean(lens)))
+        assert q["min_length"] == min(lens) and q["max_length"] == max(lens)

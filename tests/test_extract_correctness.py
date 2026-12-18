@@ -52,7 +52,7 @@ def _naive_vplot(
                 rels.append((mid - c) if a_st >= 0 else (c - mid))
             elif feature == "cuts":
                 if strands is not None:
-                    rels.append((s - c) if a_st >= 0 else (c - s))
+                    rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     if a_st >= 0:
                         rels.extend([s - c, e - c])
@@ -61,13 +61,13 @@ def _naive_vplot(
             elif feature == "cuts_plus":
                 if strands is not None:
                     if int(strands[j]) * a_st > 0:
-                        rels.append((s - c) if a_st >= 0 else (c - s))
+                        rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     rels.append((s - c) if a_st >= 0 else (c - e))
             elif feature == "cuts_minus":
                 if strands is not None:
                     if int(strands[j]) * a_st < 0:
-                        rels.append((s - c) if a_st >= 0 else (c - s))
+                        rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     rels.append((e - c) if a_st >= 0 else (c - s))
 
@@ -126,7 +126,7 @@ def _naive_matrix(
                 rels.append((mid - c) if a_st >= 0 else (c - mid))
             elif feature == "cuts":
                 if strands is not None:
-                    rels.append((s - c) if a_st >= 0 else (c - s))
+                    rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     if a_st >= 0:
                         rels.extend([s - c, e - c])
@@ -135,13 +135,13 @@ def _naive_matrix(
             elif feature == "cuts_plus":
                 if strands is not None:
                     if int(strands[j]) * a_st > 0:
-                        rels.append((s - c) if a_st >= 0 else (c - s))
+                        rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     rels.append((s - c) if a_st >= 0 else (c - e))
             elif feature == "cuts_minus":
                 if strands is not None:
                     if int(strands[j]) * a_st < 0:
-                        rels.append((s - c) if a_st >= 0 else (c - s))
+                        rels.append((s - c) if a_st >= 0 else (c - s - 1))
                 else:
                     rels.append((e - c) if a_st >= 0 else (c - s))
 
@@ -395,3 +395,62 @@ def test_stranded_minus_anchor_is_exact_mirror_of_plus_anchor(width):
     # cuts-mode events land in the same bins as the matrix
     m_bins = np.flatnonzero(accumulate_matrix(store_m, a_m, upstream=40, downstream=45, bin_size=1, feature="cuts")[0][0])
     assert set(np.floor(rl_m + 40).astype(int)) == set(m_bins)
+
+
+def test_exact_division_bin_boundary_49_and_anchor_validation():
+    """Verify IEEE-754 exact boundary binning for bin_size=49 (where 49 * (1/49) < 1.0)."""
+    from pyvplot.extract import accumulate_matrix_pair, normalize_anchors
+
+    # Anchor at 1000, upstream=98, downstream=98, bin_size=49 -> 4 bins [-98,-49), [-49,0), [0,49), [49,98)
+    # Fragment midpoint at 1000 - 49 = 951 -> rel = -49 -> rel + upstream = 49 -> MUST land in bin 1, not bin 0!
+    store = FragmentStore(
+        starts={"chr1": np.array([926, 975, 1024], dtype=np.int32)},
+        ends={"chr1": np.array([976, 1025, 1074], dtype=np.int32)},  # midpoints: 951 (-49), 1000 (0), 1049 (+49)
+        assay="chec",
+    )
+    anchors = pd.DataFrame({"chrom": ["chr1"], "center": [1000.0], "strand": ["+"]})
+    ref_m = _naive_matrix(store, anchors, upstream=98, downstream=98, bin_size=49, feature="midpoint", len_range=None)
+    ref_v = _naive_vplot(store, anchors, upstream=98, downstream=98, min_len=20, max_len=100, pos_bin=49, len_bin=10, feature="midpoint")
+    for nb in ([False, True] if HAS_NUMBA else [False]):
+        got_m, _ = accumulate_matrix(store, anchors, upstream=98, downstream=98, bin_size=49, feature="midpoint", use_numba=nb)
+        got_v, _ = accumulate_vplot(store, anchors, upstream=98, downstream=98, min_len=20, max_len=100, pos_bin=49, len_bin=10, feature="midpoint", use_numba=nb)
+        np.testing.assert_array_equal(got_m, ref_m)
+        np.testing.assert_array_equal(got_v, ref_v)
+    assert ref_m[0].tolist() == [0.0, 1.0, 1.0, 1.0]
+
+    # Single-pass accumulate_matrix_pair matches separate accumulate_matrix calls
+    rand_store = _make_random_store(seed=17, n_frags=400)
+    rng = np.random.default_rng(18)
+    rand_anchors = pd.DataFrame(
+        {
+            "chrom": rng.choice(["chr1", "chr2"], size=30),
+            "start": (st := rng.integers(800, 4500, size=30)),
+            "end": st + 15,
+            "strand": rng.choice(["+", "-"], size=30),
+        }
+    )
+    for split_by, fa, fb in (
+        ("strand", "cuts_plus", "cuts_minus"),
+        ("proximity", "cuts_proximal", "cuts_distal"),
+    ):
+        for nb in ([False, True] if HAS_NUMBA else [False]):
+            ma, mb, _ = accumulate_matrix_pair(
+                rand_store, rand_anchors, upstream=80, downstream=80, bin_size=1,
+                split_by=split_by, len_range=(20, 180), motif_overlap="any", use_numba=nb,
+            )
+            ra, _ = accumulate_matrix(
+                rand_store, rand_anchors, upstream=80, downstream=80, bin_size=1,
+                feature=fa, len_range=(20, 180), motif_overlap="any", use_numba=nb,
+            )
+            rb, _ = accumulate_matrix(
+                rand_store, rand_anchors, upstream=80, downstream=80, bin_size=1,
+                feature=fb, len_range=(20, 180), motif_overlap="any", use_numba=nb,
+            )
+            np.testing.assert_array_equal(ma, ra)
+            np.testing.assert_array_equal(mb, rb)
+
+    # NaN anchor rejection & MACS3 relative-summit warning
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        normalize_anchors(pd.DataFrame({"chrom": ["chr1"], "center": [np.nan]}))
+    with pytest.warns(UserWarning, match="outside"):
+        normalize_anchors(pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [1200], "summit": [85]}))

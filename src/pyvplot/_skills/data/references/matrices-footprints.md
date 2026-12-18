@@ -29,7 +29,6 @@ pyvplot plots its own heatmaps and depends on no heatmap package.
 fig, (ax_prof, ax_heat) = mat_tf.normalize("cpm").plot()           # order="mean" (default): strongest rows on top
 mat_tf.plot(order=np.argsort(-scores["protection_score"].to_numpy()))   # any row order, or a subset of rows
 mat_tf.normalize("row_zscore").plot()                               # negative values -> RdBu_r centred on 0
-p = mat_tf.plot_plotnine()                                          # geom_raster; slow beyond ~1e6 cells
 
 # Plain-dict export for any other tool (no pyvplot import needed on the other side)
 d = mat_tf.to_dict()   # values, region_index, upstream, downstream, bin_size
@@ -52,7 +51,6 @@ fp = vp.cut_site_footprint(
 )
 df = fp.to_dataframe()      # columns: pos, strand, signal
 fig, ax = fp.plot()
-p = fp.plot_plotnine()
 
 # Near vs far end, only fragments overlapping the motif (give anchors start/end for the motif width)
 motifs = anchors.assign(start=anchors["center"] - 5, end=anchors["center"] + 5)
@@ -83,10 +81,6 @@ Returned DataFrame is indexed by `region_index` with columns:
 - `protection_score`: `log2((flank_density + pseudocount) / (center_density + pseudocount))` (**higher / positive = stronger protection**)
 - `footprint_depth`: `center_density - flank_density` (**more negative = deeper protection dip**)
 - `accessibility`: combined per-bp density across center + flanks.
-
-## De-Novo Footprint Scanning
-
-To call bound sites without known motif positions (cut pillars and pillar-pair motifs), read `references/pillar-scanning.md`.
 
 ## Footguns
 

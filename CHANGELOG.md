@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Removed (scope cleanup; archived at git tag `archive/pillars-v0`)
+- Removed `plotnine` integration (`plot_*_plotnine`, `.plot_plotnine()`, and the `plotnine` optional dependency) to keep plotting focused on `matplotlib` while keeping tidy `.to_dataframe()` export everywhere. Added `VPlotCollection.plot(rows=..., cols=..., ncols=...)` as a shared-scale `matplotlib` grid renderer and `VPlot.plot(marginals=True)` for 1D position/length marginal plots.
+- Removed the experimental de-novo footprint / cut-pillar scanner (`pillars.py`, `scan_locus_pillars`, `scan_genome_pillars`, `LocusPillarScan`, `occupancy_profile`, `pillar_expected_cuts`, `find_active_windows`, and `benchmarks/footprints/`).
+
+### Fixed
+- `KmerBiasTable.from_cuts`: scaled the empirical-Bayes pseudocount to expected counts `(obs + pc) / (expected_obs + pc)` so absent/rare k-mers (e.g., 8-mers) shrink smoothly toward `1.0` instead of inflating by `~total_bg / total_obs`. Also reduced `_mask_sequence` peak memory from ~8 GB to ~250 MB on human chr1, closed owned `pysam.FastaFile` handles, accepted BED paths in `exclude=`, fixed `.csv.gz` parsing in `from_table`, guarded `1 <= k <= 12` before allocation in `from_dict`, rejected negative/non-finite weights, and used `SignalMatrix.is_stranded` in `correct_matrix` so unregistered custom stranded assays are handled cleanly.
+- `extract.py`: replaced reciprocal multiplication (`* inv_bin`) with exact division (`/ bin_size`) across all Numba and NumPy kernels to prevent IEEE-754 boundary mis-binning for non-power-of-2 bin sizes (e.g. `49`). Added `NaN`/`inf` anchor rejection and MACS3 relative-summit out-of-interval warning in `normalize_anchors`.
+- `merge_intervals` / `exclude_regions` / `frip`: drop zero-width intervals (`end <= start`) so `[p, p)` no longer matches spanning fragments under `mode="overlap"`. Added chromosome-naming mismatch warning to `frip`.
+- `FragmentStore.from_fragments_bed`: fixed 6-column stranded BED parsing when column 4 (name) is `"-"`/`"+"`, skipped `count <= 0` rows under `use_count=True`, and rejected BEDPE inputs on single-end stranded assays.
+- `SignalMatrix`: preserved `+kmer_bias` suffix in `normalize()` and exact `raw_count_scale()` on `cpm+kmer_bias`/`rpkm+kmer_bias`; fixed `subset()` for `slice` and scalar `int`; replaced hardcoded/SciPy `ci` lookup with stdlib `statistics.NormalDist().inv_cdf`; rejected non-linear normalizations (`row_sum`, `zscore`, `row_zscore`) in `cut_site_footprint(split_strands=True)` and signed/negative inputs in `footprint_score` / `correct_matrix` / `normalize_by_control`.
+- `VPlot`: fixed `marginal_position` at `len_bin=1` to include upper inclusive bounds (e.g. `"tf"` includes 120 bp; single-value ranges `(50, 50)` work), guarded `diff(mode="log2fc"|"ratio")` against signed inputs, warned on double smoothing with `smooth_before=False`, and guarded `to_dataframe` against reserved column collisions.
+- `plotting.py`: auto-selected diverging `RdBu_r` centred at `0` for `log2_oe` and `row_zscore` V-plots and `TwoSlopeNorm(vcenter=1.0)` for `diff:ratio` V-plots; fixed `plot_insert_size_matplotlib(..., log_y=True)` with zero counts; handled 0-row `SignalMatrix.plot()` cleanly and added `fig=` support for `SubFigure` composition.
+- `export.py`: fixed `to_binned_track(..., feature="coverage", chrom_sizes=...)` to clip fragments before summing and divide partial trailing bins by actual width (preserving base-pair coverage conservation); auto-fetched `chrom_sizes` from `pymisha.gintervals_all()` in `to_pymisha` and warned on unknown contigs.
+- `locus.py`: accepted duck-typed region objects (`.chrom`, `.start`, `.end`, optional `.strand`), rejected negative `start`, and preserved `Categorical` dtypes on empty `LocusVPlot.points`.
+- `qc.py`: respected non-unit lag spacing in `estimate_nrl`, and computed same-strand pairs on stranded stores in `phasogram(mode="start"|"end")`.
+
+### Added
+- `FragmentStore.filter(len_range=...)` supporting named assay size bins, `FragmentStore.downsample(n=..., fraction=..., seed=...)`, and selective chromosome loading `FragmentStore.load(..., chroms=...)` for both `.npz` and `.parquet`.
+- `KmerBiasTable.save()` / `.load()` (`.npz`, `.tsv[.gz]`, `.csv[.gz]`) and `.to_dataframe()`.
+- `VPlotCollection.plot(rows=..., cols=..., ncols=...)` and `VPlot.plot(marginals=True)`.
+
+### Performance
+- `FragmentStore`: cached lazy `_length_counts()` histogram avoids allocating full `store.lengths()` in `vplot`, `locus_vplot`, `insert_size_distribution`, and `qc_summary`; Parquet stores write one row group per dictionary-encoded chromosome for fast selective loads and handle external string-strand Parquet files cleanly.
+- `KmerBiasTable`: single-pass forward + reverse-complement k-mer counting (eliminating the 250 MB RC chromosome copy) and vectorized 2D `expected_matrix`.
+- `cut_site_footprint(split_strands=True)`: single-pass dual-output Numba/NumPy accumulation (`accumulate_matrix_pair`).
+- `phasogram`: collapses duplicate positions into weighted unique counts (`np.unique`) with parallel chunked Numba accumulation, eliminating $O(N^2)$ pileup blowups.
+- `to_bedgraph` and `to_bigwig`: vectorized CSV output and single-pass chromosome grouping.
+
 ### Changed (V-plot CPM naming; anchor count)
 - `VPlot.normalize("cpm_per_anchor")` is the new name for what `VPlot.normalize("cpm")` computed: `counts / (n_fragments / 1e6) / n_anchors`. It is now the default of `VPlot.normalize()` and of `VPlot.diff(normalize_first=...)`, and the label is `normalization == "cpm_per_anchor"`. `"cpm"` on a V-plot still works as an alias with the same values but raises a `FutureWarning`, because elsewhere (`SignalMatrix.normalize`, `to_binned_track`) `"cpm"` is plain library-size CPM. `"cpm_total"` remains the library-size CPM of a V-plot. Code that checks `v.normalization == "cpm"` needs updating.
 - `VPlot.n_anchors` counts only anchors on chromosomes where the store has fragments; the number passed in is in `metadata["n_anchors_input"]`. Anchors on absent chromosomes (usually a `chr1` vs `1` mismatch) used to dilute `cpm_per_anchor` and `per_anchor` values by the fraction missing. Counts and all other normalisations are unchanged.

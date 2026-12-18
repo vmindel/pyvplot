@@ -21,6 +21,10 @@ bias = vp.KmerBiasTable.from_cuts(
 # matches excluded: off-peak motif copies can still be weakly bound (KLF5 ChEC-seq), and a
 # table fitted on them learns that protection as sequence preference.
 
+# Save / reload a fitted KmerBiasTable (.npz, .tsv, .tsv.gz, .csv, .csv.gz)
+bias.save("mnase_6mer_bias.npz")
+bias = vp.KmerBiasTable.load("mnase_6mer_bias.npz")
+
 # Or load an existing TSV/CSV/DataFrame (kmer, score)
 bias = vp.KmerBiasTable.from_table("tn5_6mer_bias.tsv")
 

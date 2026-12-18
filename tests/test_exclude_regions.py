@@ -171,6 +171,12 @@ def test_merge_intervals():
     # [0,5) and [5,8) touch, [10,20) is separate, [100,120) absorbs [100,110), [300,310) is separate
     assert s.tolist() == [0, 10, 100, 300] and e.tolist() == [8, 20, 120, 310]
     assert all(len(a) == 0 for a in merge_intervals(np.array([]), np.array([])))
+    # Zero-width intervals [50, 50) are dropped and must not match spanning fragments
+    zs, ze = merge_intervals(np.array([50, 100]), np.array([50, 120]))
+    assert zs.tolist() == [100] and ze.tolist() == [120]
+    st = FragmentStore.from_arrays({"chr1": np.array([10])}, {"chr1": np.array([90])})
+    kept = st.exclude_regions(pd.DataFrame({"chrom": ["chr1"], "start": [50], "end": [50]}), mode="overlap")
+    assert kept.n_fragments == 1
 
 
 def test_save_load_keeps_the_record(tmp_path: Path):

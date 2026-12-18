@@ -64,7 +64,7 @@ Use `normalize("cpm_per_anchor")` when comparing samples, and `diff()` for mutan
 
 ```py
 v_oe.plot()                  # matplotlib: returns (fig, ax)
-v_oe.plot_plotnine()         # plotnine ggplot object
+v_oe.plot(marginals=True)    # V-plot with 1D position & length marginals
 v.to_dataframe()             # tidy pos / length / value, e.g. for ggplot2 in R
 ```
 

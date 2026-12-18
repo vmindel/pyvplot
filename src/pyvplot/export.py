@@ -100,40 +100,56 @@ def to_binned_track(
         chrom_limit = int(chrom_sizes[chrom]) if chrom_sizes is not None and chrom in chrom_sizes else None
 
         if feat == "coverage":
-            # Exact per-bin average base coverage via sweep over bin endpoints
-            b_start = (s // bs).astype(np.int64)
-            b_end = ((e - 1) // bs).astype(np.int64)
+            # Exact per-bin average base coverage via sweep over bin endpoints,
+            # clipped to [0, chrom_limit) before summing and divided by actual
+            # bin width so total base-pair coverage is conserved on partial end bins.
+            s_cov = s.astype(np.int64, copy=False)
+            e_cov = e.astype(np.int64, copy=False)
+            if chrom_limit is not None:
+                keep = (s_cov < chrom_limit) & (e_cov > 0)
+                if not np.any(keep):
+                    continue
+                s_cov = np.maximum(s_cov[keep], 0)
+                e_cov = np.minimum(e_cov[keep], chrom_limit)
+            else:
+                keep = e_cov > s_cov
+                if not np.any(keep):
+                    continue
+                s_cov = s_cov[keep]
+                e_cov = e_cov[keep]
+
+            b_start = s_cov // bs
+            b_end = (e_cov - 1) // bs
             max_bin = int(np.max(b_end))
-            # Difference array for full bins strictly inside (b_start, b_end) plus boundary partial overlaps
-            vals_arr = np.zeros(max_bin + 2, dtype=np.float64)
+            bp_arr = np.zeros(max_bin + 2, dtype=np.float64)
             same_bin = b_start == b_end
             if np.any(same_bin):
                 np.add.at(
-                    vals_arr,
+                    bp_arr,
                     b_start[same_bin],
-                    (e[same_bin] - s[same_bin]).astype(np.float64) / float(bs),
+                    (e_cov[same_bin] - s_cov[same_bin]).astype(np.float64),
                 )
             multi = ~same_bin
             if np.any(multi):
                 bs_m = b_start[multi]
                 be_m = b_end[multi]
-                s_m = s[multi]
-                e_m = e[multi]
-                # First bin partial overlap
-                first_ov = ((bs_m + 1) * bs - s_m).astype(np.float64) / float(bs)
-                np.add.at(vals_arr, bs_m, first_ov)
-                # Last bin partial overlap
-                last_ov = (e_m - be_m * bs).astype(np.float64) / float(bs)
-                np.add.at(vals_arr, be_m, last_ov)
-                # Full interior bins [bs_m + 1, be_m - 1]
+                s_m = s_cov[multi]
+                e_m = e_cov[multi]
+                np.add.at(bp_arr, bs_m, ((bs_m + 1) * bs - s_m).astype(np.float64))
+                np.add.at(bp_arr, be_m, (e_m - be_m * bs).astype(np.float64))
                 has_interior = be_m > (bs_m + 1)
                 if np.any(has_interior):
                     diff = np.zeros(max_bin + 2, dtype=np.float64)
-                    np.add.at(diff, bs_m[has_interior] + 1, 1.0)
-                    np.add.at(diff, be_m[has_interior], -1.0)
-                    vals_arr += np.cumsum(diff)
-            nz_bins = np.flatnonzero(vals_arr > 0.0)
-            bin_vals = vals_arr[nz_bins] * scale
+                    np.add.at(diff, bs_m[has_interior] + 1, float(bs))
+                    np.add.at(diff, be_m[has_interior], -float(bs))
+                    bp_arr += np.cumsum(diff)
+            nz_bins = np.flatnonzero(bp_arr > 0.0)
+            starts_out = nz_bins * bs
+            ends_out = starts_out + bs
+            if chrom_limit is not None:
+                ends_out = np.minimum(ends_out, chrom_limit)
+            widths = (ends_out - starts_out).astype(np.float64)
+            bin_vals = (bp_arr[nz_bins] / widths) * scale
         else:
             if feat == "midpoint":
                 pos = (s.astype(np.int64) + e.astype(np.int64)) // 2
@@ -156,14 +172,13 @@ def to_binned_track(
             bins = pos // bs
             nz_bins, raw_counts = np.unique(bins, return_counts=True)
             bin_vals = raw_counts.astype(np.float64) * scale
-
-        starts_out = nz_bins * bs
-        ends_out = starts_out + bs
-        if chrom_limit is not None:
-            valid = starts_out < chrom_limit
-            starts_out = starts_out[valid]
-            ends_out = np.minimum(ends_out[valid], chrom_limit)
-            bin_vals = bin_vals[valid]
+            starts_out = nz_bins * bs
+            ends_out = starts_out + bs
+            if chrom_limit is not None:
+                valid = starts_out < chrom_limit
+                starts_out = starts_out[valid]
+                ends_out = np.minimum(ends_out[valid], chrom_limit)
+                bin_vals = bin_vals[valid]
 
         if len(starts_out) > 0:
             frames.append(
@@ -210,10 +225,8 @@ def to_bedgraph(
     with opener(out, "wt", encoding="utf-8") as fh:
         if track_name is not None:
             fh.write(f'track type=bedGraph name="{track_name}"\n')
-        for chrom, start, end, val in zip(
-            df["chrom"], df["start"], df["end"], df["value"], strict=True
-        ):
-            fh.write(f"{chrom}\t{int(start)}\t{int(end)}\t{float(val):.6g}\n")
+        if len(df) > 0:
+            df.to_csv(fh, sep="\t", header=False, index=False, float_format="%.6g")
     return out
 
 
@@ -262,16 +275,17 @@ def to_bigwig(
     try:
         bw.addHeader(header)
         if len(df) > 0:
-            # Write in header chromosome order
+            # Group once and write in header chromosome order
+            by_chrom = {str(c): grp for c, grp in df.groupby("chrom", sort=False)}
             for chrom, _ in header:
-                sub = df[df["chrom"] == chrom]
-                if len(sub) == 0:
+                sub = by_chrom.get(chrom)
+                if sub is None or len(sub) == 0:
                     continue
                 bw.addEntries(
                     [chrom] * len(sub),
-                    sub["start"].astype(int).tolist(),
-                    ends=sub["end"].astype(int).tolist(),
-                    values=sub["value"].astype(float).tolist(),
+                    sub["start"].to_numpy(dtype=np.int64).tolist(),
+                    ends=sub["end"].to_numpy(dtype=np.int64).tolist(),
+                    values=sub["value"].to_numpy(dtype=np.float64).tolist(),
                 )
     finally:
         bw.close()
@@ -313,14 +327,43 @@ def to_pymisha(
             "Exporting tracks to pymisha requires `pymisha` to be installed and initialized."
         ) from exc
 
+    effective_chrom_sizes = chrom_sizes
+    effective_chroms = chroms
+    if effective_chrom_sizes is None and hasattr(pm, "gintervals_all"):
+        all_iv = pm.gintervals_all()
+        if all_iv is not None and len(all_iv) > 0:
+            effective_chrom_sizes = {
+                str(c): int(e)
+                for c, e in zip(all_iv["chrom"], all_iv["end"], strict=True)
+            }
+            candidate_chroms = (
+                list(store.chroms)
+                if chroms is None
+                else [c for c in store.chroms if c in set(chroms)]
+            )
+            missing = [
+                c
+                for c in candidate_chroms
+                if c not in effective_chrom_sizes and len(store.starts[c]) > 0
+            ]
+            if missing:
+                shown = ", ".join(repr(c) for c in missing[:5]) + (" ..." if len(missing) > 5 else "")
+                warnings.warn(
+                    f"Skipping chromosomes absent from the active pymisha database ({shown}). "
+                    "Pass chroms= explicitly to silence this warning.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            effective_chroms = [c for c in candidate_chroms if c in effective_chrom_sizes]
+
     df = to_binned_track(
         store=store,
         feature=feature,
         len_range=len_range,
         bin_size=bin_size,
         normalize=normalize,
-        chroms=chroms,
-        chrom_sizes=chrom_sizes,
+        chroms=effective_chroms,
+        chrom_sizes=effective_chrom_sizes,
     )
     intervals = df[["chrom", "start", "end"]].copy()
     values = df["value"].to_numpy(dtype=np.float64)

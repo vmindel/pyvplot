@@ -401,3 +401,123 @@ def test_from_cuts_exclude_drops_masked_kmers_from_both_counts():
     np.testing.assert_allclose(same.weights, full.weights)
     with pytest.raises(ValueError, match="missing columns"):
         KmerBiasTable.from_cuts(store, {"chr1": seq}, k=4, cut_offset=2, exclude=pd.DataFrame({"chrom": ["chr1"]}))
+
+
+def test_from_cuts_pseudocount_shrinks_absent_kmers_to_one():
+    """Rare/absent k-mers must shrink smoothly toward neutral 1.0, never inflate by ~total_bg/total_obs."""
+    rng = np.random.default_rng(7)
+    seq = "".join(rng.choice(list("ACGT"), size=20_000))
+    starts = np.sort(rng.integers(20, 19_900, size=200)).astype(np.int32)
+    store = FragmentStore({"chr1": starts}, {"chr1": starts + 60}, assay="chec")
+
+    # With k=6 (4096 kmers) and only 400 cuts on 20kb, most 6-mers have 0 observed cuts and small bg
+    tbl = KmerBiasTable.from_cuts(store, {"chr1": seq}, k=6, pseudocount=1.0)
+    assert np.all(np.isfinite(tbl.weights))
+    # Absent k-mers (0 obs, 0 bg) must stay near 1.0, not jump to ~100x
+    assert float(np.max(tbl.weights)) < 10.0
+    assert 0.8 <= float(np.median(tbl.weights)) <= 1.2
+
+
+def test_count_kmers_both_strands_matches_two_pass():
+    from pyvplot.bias import _count_kmers, _count_kmers_both_strands, _rc_kmer_lut
+
+    rng = np.random.default_rng(13)
+    seq = "".join(rng.choice(list("ACGTN"), size=10_000, p=[0.24, 0.24, 0.24, 0.24, 0.04]))
+    k = 5
+    fwd_starts = rng.integers(-5, 10_005, size=2_000)
+    rev_starts = rng.integers(-5, 10_005, size=2_000)
+
+    bg_both, obs_both = _count_kmers_both_strands(seq, k, fwd_starts, rev_starts, _rc_kmer_lut(k), chunk=1_000)
+    bg_f, obs_f = _count_kmers(seq, k, fwd_starts, chunk=1_000)
+    rc_seq = reverse_complement(seq)
+    rc_starts = (len(seq) - k) - rev_starts
+    bg_r, obs_r = _count_kmers(rc_seq, k, rc_starts, chunk=1_000)
+    np.testing.assert_array_equal(bg_both, bg_f + bg_r)
+    np.testing.assert_array_equal(obs_both, obs_f + obs_r)
+
+
+def test_kmer_bias_save_load_csv_gz_and_validation(tmp_path: Path):
+    import gzip
+
+    tbl = KmerBiasTable.from_dict({"GATC": 4.0, "ATAT": 0.5}, cut_offset=2, normalize=True)
+    df = tbl.to_dataframe()
+    assert list(df.columns) == ["kmer", "weight"] and len(df) == 256
+
+    for name in ("bias.npz", "bias.tsv", "bias.tsv.gz", "bias.csv.gz"):
+        p = tbl.save(tmp_path / name)
+        back = KmerBiasTable.load(p)
+        assert back.k == tbl.k and back.cut_offset == tbl.cut_offset
+        np.testing.assert_allclose(back.weights, tbl.weights, rtol=1e-6)
+
+    # External .csv.gz table
+    csv_gz = tmp_path / "ext.csv.gz"
+    with gzip.open(csv_gz, "wt", encoding="utf-8") as fh:
+        fh.write("kmer,score\nAAAA,2.0\nTTTT,0.5\n")
+    ext = KmerBiasTable.from_table(csv_gz, normalize=False)
+    assert ext["AAAA"] == 2.0 and ext["TTTT"] == 0.5
+
+    # BED file path works for exclude=
+    bed = tmp_path / "ex.bed"
+    bed.write_text("chr1\t0\t5000\n", encoding="utf-8")
+    rng = np.random.default_rng(1)
+    seq = "".join(rng.choice(list("ACGT"), size=10_000))
+    starts = np.sort(rng.integers(50, 9_800, size=500)).astype(np.int32)
+    store = FragmentStore({"chr1": starts}, {"chr1": starts + 60}, assay="chec")
+    t_bed = KmerBiasTable.from_cuts(store, {"chr1": seq}, k=3, exclude=bed)
+    t_tup = KmerBiasTable.from_cuts(store, {"chr1": seq}, k=3, exclude=[("chr1", 0, 5000)])
+    np.testing.assert_allclose(t_bed.weights, t_tup.weights)
+
+    # Validation guards
+    with pytest.raises(ValueError, match="between 1 and 12"):
+        KmerBiasTable.from_dict({"A" * 15: 2.0})
+    with pytest.raises(ValueError, match="non-negative"):
+        KmerBiasTable(k=2, weights=np.array([-1.0] + [1.0] * 15))
+
+
+def test_bias_correction_custom_stranded_assay_guards_and_scale():
+    from pyvplot.assays import AssayConfig
+
+    custom_exo = AssayConfig(name="my_unregistered_exo", paired_end=False, default_feature="cuts_stranded")
+    store = FragmentStore(
+        {"chr1": np.array([50], dtype=np.int32)},
+        {"chr1": np.array([51], dtype=np.int32)},
+        strands={"chr1": np.array([-1], dtype=np.int8)},
+        assay=custom_exo,
+    )
+    import pandas as pd
+
+    anchors = pd.DataFrame({"chrom": ["chr1"], "center": [50], "strand": ["+"]})
+    mat = store.to_matrix(anchors, flank=10, bin_size=1, feature="cuts_minus")
+    assert mat.is_stranded is True
+
+    tbl = KmerBiasTable.from_dict({"AC": 4.0}, cut_offset=1, normalize=False)
+    # Put forward 'GT' (reverse 'AC') at bases 50..51 -> minus cut at base 50 has 5' boundary 51
+    seq = "A" * 50 + "GT" + "A" * 50
+    cor = tbl.correct_matrix(mat, {"chr1": seq}, anchors=anchors, pseudocount=0.0, preserve_scale=False)
+    assert cor.is_stranded is True
+    assert cor.normalization == "raw+kmer_bias"
+    assert cor.raw_count_scale() == 1.0
+    assert cor.normalize("cpm").normalization == "cpm+kmer_bias"
+    assert cor.normalize("cpm").raw_count_scale() == pytest.approx(1e6 / store.n_fragments)
+
+    # Double bias correction & signed normalizations are rejected
+    with pytest.raises(ValueError, match="already k-mer bias corrected"):
+        tbl.correct_matrix(cor, {"chr1": seq}, anchors=anchors)
+    zmat = mat.normalize("zscore")
+    with pytest.raises(ValueError, match="signed normalization"):
+        tbl.correct_matrix(zmat, {"chr1": seq}, anchors=anchors)
+
+    # normalize_by_control validates windows / region_index / signed inputs
+    m1 = SignalMatrix(values=np.ones((2, 4)), region_index=np.array(["a", "b"]), upstream=2, downstream=2, bin_size=1)
+    m2 = SignalMatrix(values=np.ones((2, 4)), region_index=np.array(["b", "a"]), upstream=2, downstream=2, bin_size=1)
+    m3 = SignalMatrix(values=np.ones((2, 4)), region_index=np.array(["a", "b"]), upstream=4, downstream=0, bin_size=1)
+    with pytest.raises(ValueError, match="anchor order"):
+        normalize_by_control(m1, m2)
+    with pytest.raises(ValueError, match="Window/bin mismatch"):
+        normalize_by_control(m1, m3)
+    with pytest.raises(ValueError, match="values \\+ pseudocount > 0"):
+        normalize_by_control(m1.normalize("zscore"), m1.normalize("zscore"), mode="log2fc", pseudocount=0.0)
+    with pytest.raises(ValueError, match="Length of `strands`"):
+        tbl.expected_matrix(["ACGT", "TGCA"], strands=["+"])
+    with pytest.raises(TypeError, match="same type"):
+        normalize_by_control(m1, np.ones((2, 4)))

@@ -119,7 +119,6 @@ def test_plots_and_vplot(store):
     fig, ax = lv.plot(color_by="motif_overlap")
     assert ax.get_xlim() == pytest.approx(lv.xlim)
     lv.plot(color_by=None)
-    assert lv.plot_plotnine() is not None
     lv.to_vplot(pos_bin=10, len_bin=10).plot()
     g = store.locus_vplot("chr1:1000-3000", motif="chr1:1980-2000", coords="genomic")
     assert g.motif_span == (1980.0, 2000.0)
@@ -139,8 +138,6 @@ def test_motif_overlap_column_is_empty_without_a_motif(store):
     assert lv.points["motif_overlap"].isna().all()
     with pytest.raises(ValueError, match="needs a motif"):
         lv.plot(color_by="motif_overlap")
-    with pytest.raises(ValueError, match="needs a motif"):
-        lv.plot_plotnine(color_by="motif_overlap")
     with_motif = store.locus_vplot("chr1:1000-3000", motif="chr1:1980-2000:+")
     assert with_motif.points["motif_overlap"].notna().all()
 
@@ -172,15 +169,6 @@ def test_plot_palette_overrides_and_merges(store):
         lv.plot(palette={"proximial": "red"})  # typo is caught, not silently ignored
     with pytest.raises(ValueError, match="color_by=None"):
         lv.plot(color_by=None, palette={"proximal": "red"})
-
-    pytest.importorskip("plotnine")
-    p = lv.plot_plotnine(palette={"distal": "#5e3c99"})
-    fig = p.draw()
-    drawn = {to_hex(c, keep_alpha=False) for coll in fig.axes[0].collections for c in coll.get_facecolors()}
-    assert "#5e3c99" in drawn and "#1b7837" in drawn  # override + default proximal
-    lv.plot_plotnine(color_by="motif_overlap", palette={"full": "#000000"}).draw()
-    with pytest.raises(ValueError, match="valid levels"):
-        lv.plot_plotnine(palette={"bogus": "red"})
 
 
 def test_minus_motif_genomic_vs_relative_end_and_tie_consistency(store):
@@ -270,3 +258,20 @@ def test_motif_cut_ends_are_labelled_upstream_downstream():
     assert up_unoriented.points["x"].tolist() == [30.0]
     assert up_unoriented.xlim == (-50.0, 60.0)
     assert up_unoriented.motif_span == (-5.0, 5.0)
+
+
+def test_duck_typed_region_negative_start_and_empty_categoricals(store):
+    from types import SimpleNamespace
+
+    reg = SimpleNamespace(chrom="chr1", start=1000, end=3000)
+    mot = SimpleNamespace(chrom="chr1", start=1980, end=2000, strand="-")
+    lv_obj = store.locus_vplot(reg, motif=mot, feature="cuts")
+    lv_str = store.locus_vplot("chr1:1000-3000", motif="chr1:1980-2000:-", feature="cuts")
+    np.testing.assert_allclose(lv_obj.points["x"], lv_str.points["x"])
+
+    with pytest.raises(ValueError, match="start < 0"):
+        store.locus_vplot(("chr1", -10, 100))
+
+    empty = store.locus_vplot("chr1:100000-100500")
+    assert isinstance(empty.points["end"].dtype, pytest.importorskip("pandas").CategoricalDtype)
+    assert isinstance(empty.points["motif_overlap"].dtype, pytest.importorskip("pandas").CategoricalDtype)

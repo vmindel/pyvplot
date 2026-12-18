@@ -13,7 +13,7 @@ The core depends only on NumPy and pandas. The extras add:
 | `numba` | `numba` | Parallel compiled kernels. Results are identical without it; V-plots were about 6× slower without it on 4 cores. |
 | `bam` | `pysam` | `FragmentStore.from_bam`; also opens FASTA files for `KmerBiasTable.from_cuts` |
 | `io` | `pyarrow` | `.parquet` stores (`.npz` needs nothing extra) |
-| `plot` | `matplotlib`, `plotnine`, `scipy` | `.plot()` / `.plot_plotnine()`, faster smoothing and peak finding |
+| `plot` | `matplotlib`, `scipy` | `.plot()`, faster smoothing and peak finding |
 | `bigwig` | `pyBigWig` | `to_bigwig` (not included in `all`) |
 | `all` | everything above except `pyBigWig` | |
 

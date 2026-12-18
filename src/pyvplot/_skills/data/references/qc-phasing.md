@@ -38,7 +38,6 @@ ph = vp.phasogram(
 print(ph.nrl, ph.nrl_peak_fit, ph.nrl_fft, ph.r_squared, ph.peak_positions)
 df = ph.to_dataframe()              # columns: lag, count, smoothed
 fig, ax = ph.plot()
-p = ph.plot_plotnine()
 ```
 
 `vp.estimate_nrl` detrends the smoothed phasogram with a wide Gaussian baseline, computes both an FFT periodogram (`nrl_fft`) and a harmonic peak-spacing linear regression (`nrl_peak_fit` + `r_squared`), and uses `nrl_peak_fit` when at least 2 consistent peaks fall inside `expected_nrl_range` (falling back to `nrl_fft`).

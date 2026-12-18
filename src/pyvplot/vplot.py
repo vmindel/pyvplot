@@ -410,7 +410,7 @@ class VPlot:
             a = a.normalize(normalize_first)
             b = b.normalize(normalize_first)
 
-        if smooth_sigma is not None and smooth_before:
+        if smooth_sigma is not None:
             if "smooth_sigma" in a.metadata or "smooth_sigma" in b.metadata:
                 warnings.warn(
                     "One or both V-plots were already smoothed before diff(), and smooth_sigma="
@@ -419,8 +419,9 @@ class VPlot:
                     UserWarning,
                     stacklevel=2,
                 )
-            a = a.smooth(smooth_sigma)
-            b = b.smooth(smooth_sigma)
+            if smooth_before:
+                a = a.smooth(smooth_sigma)
+                b = b.smooth(smooth_sigma)
 
         if pseudocount is None:
             # One shared value for both samples, so cells empty in both give exactly 0;
@@ -432,6 +433,11 @@ class VPlot:
             pc = float(pseudocount)
 
         m = mode.lower()
+        if m in {"log2fc", "ratio"} and (np.any(a.counts + pc <= 0.0) or np.any(b.counts + pc <= 0.0)):
+            raise ValueError(
+                f"VPlot.diff(mode={mode!r}) requires counts + pseudocount > 0 (got signed/negative "
+                f"values under normalization {a.normalization!r}); use mode='subtract' or 'zscore'."
+            )
         if m == "log2fc":
             vals = np.log2((a.counts + pc) / (b.counts + pc))
         elif m == "subtract":
@@ -450,6 +456,10 @@ class VPlot:
         if smooth_sigma is not None and not smooth_before:
             vals = _gaussian_filter_2d(vals, sigma=smooth_sigma)
 
+        diff_meta: dict[str, Any] = {"diff_mode": m, "pseudocount": pc}
+        if smooth_sigma is not None:
+            diff_meta["smooth_sigma"] = smooth_sigma
+
         return VPlot(
             counts=np.ascontiguousarray(vals, dtype=np.float64),
             pos_edges=self.pos_edges.copy(),
@@ -461,7 +471,7 @@ class VPlot:
             normalization=f"diff:{m}",
             is_diff=True,
             genome_len_counts=None,
-            metadata={"diff_mode": m, "pseudocount": pc},
+            metadata=diff_meta,
             motif_overlap=self.motif_overlap,
         )
 
@@ -472,17 +482,27 @@ class VPlot:
     ) -> pd.DataFrame:
         """Collapse the V-plot along fragment length to a 1D positional profile.
 
-        ``len_range`` keeps length rows whose bin centre lies in the inclusive
-        ``(min_len, max_len)`` range; a size-bin name of this V-plot's assay
-        (``"tf"``, ``"nfr"``, ...) also works. Returns columns ``pos`` and ``value``.
+        For 1-bp length bins (``len_bin == 1``), keeps rows whose integer fragment
+        length lies in the inclusive ``(min_len, max_len)`` range—matching
+        ``to_matrix(len_range=...)`` exactly. For coarser bins, keeps rows whose
+        bin centre lies in ``(min_len, max_len)`` (or the bin containing a
+        single-length query ``lo == hi``). A named assay size bin (``"tf"``,
+        ``"nfr"``, ...) also works. Returns columns ``pos`` and ``value``.
         """
         if isinstance(len_range, str):
             len_range = resolve_len_range(self.assay, len_range)
         if len_range is None:
             sub = self.counts
         else:
-            lc = self.len_centers
-            mask = (lc >= len_range[0]) & (lc <= len_range[1])
+            lo, hi = float(len_range[0]), float(len_range[1])
+            if self.len_bin == 1.0:
+                starts = self.len_edges[:-1]
+                mask = (starts >= lo) & (starts <= hi)
+            elif lo == hi:
+                mask = (self.len_edges[:-1] <= lo) & (lo < self.len_edges[1:])
+            else:
+                lc = self.len_centers
+                mask = (lc >= lo) & (lc <= hi)
             sub = self.counts[mask, :]
 
         if sub.shape[0] == 0:
@@ -504,14 +524,18 @@ class VPlot:
         """Collapse the V-plot along position to a 1D fragment-length profile.
 
         ``pos_range`` keeps position columns whose bin centre lies in the inclusive
-        ``(min_pos, max_pos)`` range (bp from the anchor). Returns columns ``length``
-        and ``value``.
+        ``(min_pos, max_pos)`` range (or the bin containing ``a`` when ``a == b``).
+        Returns columns ``length`` and ``value``.
         """
         if pos_range is None:
             sub = self.counts
         else:
-            pc = self.pos_centers
-            mask = (pc >= pos_range[0]) & (pc <= pos_range[1])
+            lo, hi = float(pos_range[0]), float(pos_range[1])
+            if lo == hi:
+                mask = (self.pos_edges[:-1] <= lo) & (lo < self.pos_edges[1:])
+            else:
+                pc = self.pos_centers
+                mask = (pc >= lo) & (pc <= hi)
             sub = self.counts[:, mask]
 
         if sub.shape[1] == 0:
@@ -526,7 +550,11 @@ class VPlot:
         return pd.DataFrame({"length": self.len_centers, "value": vals})
 
     def to_dataframe(self, label: str | None = None, **extra_cols: Any) -> pd.DataFrame:
-        """Convert V-plot to a tidy DataFrame (``pos``, ``length``, ``value``) for ``plotnine``."""
+        """Convert V-plot to a tidy DataFrame (``pos``, ``length``, ``value``)."""
+        reserved = {"pos", "length", "value"}
+        overlap = reserved & set(extra_cols)
+        if overlap:
+            raise ValueError(f"extra_cols cannot override reserved column(s): {sorted(overlap)}.")
         n_len, n_pos = self.shape
         pos_grid = np.tile(self.pos_centers, n_len)
         len_grid = np.repeat(self.len_centers, n_pos)
@@ -547,15 +575,9 @@ class VPlot:
 
         return plot_vplot_matplotlib(self, **kwargs)
 
-    def plot_plotnine(self, **kwargs: Any) -> Any:
-        """Render V-plot as a ``plotnine`` ``ggplot`` object."""
-        from pyvplot.plotting import plot_vplot_plotnine
-
-        return plot_vplot_plotnine(self, **kwargs)
-
 
 class VPlotCollection:
-    """Collection of labeled [`VPlot`][pyvplot.VPlot] objects for multi-condition faceting."""
+    """Collection of labeled [`VPlot`][pyvplot.VPlot] objects for multi-condition grids."""
 
     def __init__(self, items: list[tuple[VPlot, dict[str, Any]]] | None = None) -> None:
         self._items: list[tuple[VPlot, dict[str, Any]]] = list(items) if items is not None else []
@@ -577,17 +599,17 @@ class VPlotCollection:
         return list(self._items)
 
     def to_dataframe(self) -> pd.DataFrame:
-        """Export all V-plots into a single tidy DataFrame ready for ``plotnine`` ``facet_grid``."""
+        """Export all V-plots into a single tidy DataFrame."""
         if not self._items:
             return pd.DataFrame(columns=["pos", "length", "value"])
         frames = [vp.to_dataframe(**meta) for vp, meta in self._items]
         return pd.concat(frames, ignore_index=True)
 
-    def plot_plotnine(self, facet: str | None = None, **kwargs: Any) -> Any:
-        """Render faceted V-plots with ``plotnine``."""
-        from pyvplot.plotting import plot_vplot_collection_plotnine
+    def plot(self, **kwargs: Any) -> Any:
+        """Render the collection as a shared-scale ``matplotlib`` grid; returns ``(fig, axes)``."""
+        from pyvplot.plotting import plot_vplot_collection_matplotlib
 
-        return plot_vplot_collection_plotnine(self, facet=facet, **kwargs)
+        return plot_vplot_collection_matplotlib(self, **kwargs)
 
 
 def vplot(
@@ -691,15 +713,8 @@ def vplot(
     pos_edges = np.arange(-up, dn + pos_bin, pos_bin, dtype=np.float64)
     len_edges = np.arange(min_len, max_len + len_bin, len_bin, dtype=np.float64)
 
-    # Precompute genome-wide length bin counts for expected_from="genome"
-    n_len = len(len_edges) - 1
-    genome_len_counts = np.zeros(n_len, dtype=np.float64)
-    if store.n_fragments > 0:
-        all_lens = store.lengths()
-        in_range = (all_lens >= min_len) & (all_lens < max_len)
-        if np.any(in_range):
-            l_bins = (all_lens[in_range] - min_len) // len_bin
-            genome_len_counts = np.bincount(l_bins, minlength=n_len).astype(np.float64)
+    # Precompute genome-wide length bin counts from cached store length histogram
+    genome_len_counts = store._length_bin_counts(int(min_len), int(max_len), int(len_bin))
 
     return VPlot(
         counts=grid,

@@ -53,7 +53,6 @@ io = [
 ]
 plot = [
     "matplotlib>=3.7",
-    "plotnine>=0.13",
     "scipy>=1.11",
 ]
 bigwig = [
@@ -64,7 +63,6 @@ all = [
     "pysam>=0.22",
     "pyarrow>=14.0",
     "matplotlib>=3.7",
-    "plotnine>=0.13",
     "scipy>=1.11",
 ]
 dev = [
@@ -74,7 +72,6 @@ dev = [
     "pysam>=0.22",
     "pyarrow>=14.0",
     "matplotlib>=3.7",
-    "plotnine>=0.13",
     "scipy>=1.11",
 ]
 docs = [
@@ -85,7 +82,6 @@ docs = [
     "pysam>=0.22",
     "pyarrow>=14.0",
     "matplotlib>=3.7",
-    "plotnine>=0.13",
     "scipy>=1.11",
 ]
 

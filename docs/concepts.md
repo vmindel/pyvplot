@@ -12,21 +12,25 @@ FragmentStore  ── save() / load() ──▶  sample.frags.npz
 VPlot · SignalMatrix · CutSiteFootprint · footprint_score table
    │  (6) normalise
    ▼
-plot · tidy DataFrame for ggplot2/plotnine · bedGraph / BigWig / misha track
+plot · tidy DataFrame for ggplot2 · bedGraph / BigWig / misha track
 ```
 
 ## Which function do I want?
 
 | Question | Call | Returns |
 | :--- | :--- | :--- |
+| Filter, blacklist, or depth-match a store | `store.filter(len_range="tf")`, `store.exclude_regions(...)`, `store.downsample(n=...)` | [`FragmentStore`](api/store.md) |
 | Where, relative to my motifs, do fragments of each length sit? | `store.vplot(anchors, ...)` | [`VPlot`](api/vplot.md): 2D counts, length × position |
 | Did that change between conditions? | `v_mut.diff(v_wt)` | `VPlot` with `is_diff=True` |
+| Compare several V-plots on one colour scale | `vp.VPlotCollection().add(...).plot(rows=..., cols=...)` | `(fig, axes)` matplotlib grid |
+| Inspect every individual fragment at one locus | `store.locus_vplot("chr1:1000-3000", motif=...)` | [`LocusVPlot`](api/locus.md) |
 | Per-motif signal from one size class, as a heatmap | `store.to_matrix(anchors, len_range="tf").plot()` | [`SignalMatrix`](api/matrices.md): anchors × bins |
-| Base-resolution cleavage around a motif, by strand | `store.cut_site_footprint(anchors)` | [`CutSiteFootprint`](api/matrices.md) |
+| Base-resolution cleavage around a motif, by end | `store.cut_site_footprint(anchors)` | [`CutSiteFootprint`](api/matrices.md) |
 | One protection number per motif | `store.footprint_score(anchors)` | DataFrame indexed by anchor |
 | Every fragment near every anchor, for custom analysis | `store.extract_events(anchors)` | DataFrame, one row per fragment |
 | Library QC: lengths, size classes, FRiP | `store.qc_summary(peaks=...)` | dict |
 | Nucleosome repeat length | `store.phasogram(len_range=...)` | [`PhasogramResult`](api/qc.md) |
+| Model and remove enzyme sequence cleavage bias | `vp.KmerBiasTable.from_cuts(...)` | [`KmerBiasTable`](api/bias.md) |
 | Genome-wide track of one size class | `vp.to_bedgraph(store, ...)`, `to_bigwig`, `to_pymisha` | file / misha track |
 
 Every `store.method(...)` is the same as the module function `vp.method(store, ...)`, with the same arguments.
@@ -55,7 +59,8 @@ The `assay` preset sets three things:
 
 These bins are starting points, not calibrated values. Check them against your own insert-size distribution (`store.insert_size_distribution()`), and define your own with `vp.register_assay(vp.get_assay("chec").with_overrides(name="chec_mine", size_bins={...}))`.
 
-**The Tn5 shift is applied once, at ingestion.** `from_bam` applies it by default (`apply_shift=True`). `from_fragments_bed` does not, because 10x and ArchR fragment files are already shifted. Shifting twice moves every ATAC cut by 4–5 bp and shortens every fragment by 9 bp.
+!!! warning "Never double-shift ATAC fragments"
+    The Tn5 shift (`+4` / `-5`) is applied **once, at ingestion**. `from_bam` applies it by default (`apply_shift=True`). `from_fragments_bed` does **not** (`apply_shift=False`), because 10x and ArchR fragment files are already shifted. Shifting twice moves every ATAC cut by 4–5 bp and shortens every fragment by 9 bp.
 
 **Read filters in `from_bam`.** The defaults are MAPQ ≥ 20 and fragment length 10–1000 bp. Unmapped, mate-unmapped, secondary, supplementary and QC-fail reads are dropped. **Duplicates are kept** unless you pass `dedup=True` (drop flagged duplicates and identical coordinates), `"flag"` or `"coords"`. `pairing="read1"` (the default) takes each fragment from read 1's template length. `pairing="mate"` pairs mates by name and requires both to pass MAPQ, which costs memory proportional to unpaired reads in flight.
 
@@ -124,9 +129,10 @@ Length plays two different roles.
 
 **V-plot length axis.** `vplot(min_len=20, max_len=250, len_bin=5)` defines bin edges: half-open `[20, 250)`, in 5 bp rows. It takes numbers only, and `max_len - min_len` must be a multiple of `len_bin`.
 
-**Length filter, everywhere else.** `len_range=(20, 120)` keeps fragments with `20 <= length <= 120`. Both bounds are inclusive. You can also pass a size-bin name of the store's assay, such as `len_range="tf"`. This works in `to_matrix`, `cut_site_footprint`, `footprint_score`, `extract_events`, `phasogram`, `VPlot.marginal_position` and all track exporters. `store.filter(min_len=, max_len=)` is inclusive too.
+**Length filter, everywhere else.** `len_range=(20, 120)` keeps fragments with `20 <= length <= 120`. Both bounds are inclusive. You can also pass a size-bin name of the store's assay, such as `len_range="tf"`. This works in `to_matrix`, `cut_site_footprint`, `footprint_score`, `extract_events`, `phasogram`, `VPlot.marginal_position`, `store.filter(len_range=...)`, and all track exporters. `store.filter(min_len=, max_len=)` is inclusive too.
 
-So `to_matrix(len_range=(20, 120))` selects the same fragments as V-plot rows from `min_len=20, max_len=121`.
+!!! tip "Half-open axis vs. inclusive filter"
+    `to_matrix(len_range=(20, 120))` selects the exact same fragments as V-plot rows from `min_len=20, max_len=121`.
 
 ## 6. Normalisation
 

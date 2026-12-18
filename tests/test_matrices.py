@@ -222,3 +222,38 @@ def test_on_store_must_match_the_rows():
     with pytest.raises(ValueError, match="one entry per row"):
         SignalMatrix(values=np.zeros((3, 4)), region_index=np.arange(3), upstream=2, downstream=2,
                      bin_size=1, on_store=np.array([True, False]))
+
+
+def test_signal_matrix_subset_ci_and_footprint_guards():
+    store, anchors = _make_protected_motif_store()
+    mat = store.to_matrix(anchors, flank=40, bin_size=10, feature="cuts")
+
+    # subset() handles slice and scalar int while preserving 2D shape
+    sub_slice = mat.subset(slice(0, 1))
+    assert sub_slice.shape == (1, 8) and sub_slice.region_index.tolist() == ["motif_bound"]
+    sub_int = mat.subset(1)
+    assert sub_int.shape == (1, 8) and sub_int.region_index.tolist() == ["motif_unbound"]
+    assert sub_int.on_store is not None and sub_int.on_store.shape == (1,)
+
+    # Arbitrary confidence level (no scipy required) & invalid ci guard
+    prof80 = mat.mean_profile(ci=0.80)
+    prof95 = mat.mean_profile(ci=0.95)
+    assert np.all((prof80["ci_high"] - prof80["ci_low"]) <= (prof95["ci_high"] - prof95["ci_low"]) + 1e-12)
+    with pytest.raises(ValueError, match="ci"):
+        mat.mean_profile(ci=1.0)
+
+    # cut_site_footprint rejects non-linear normalizations with split_strands=True
+    for bad_norm in ("row_sum", "row_zscore", "zscore"):
+        with pytest.raises(ValueError, match="linear"):
+            cut_site_footprint(store, anchors, flank=40, split_strands=True, normalize=bad_norm)
+
+    # Linear normalization with single-pass split_strands=True preserves plus + minus == combined
+    fp_cpm = cut_site_footprint(store, anchors, flank=40, split_strands=True, normalize="cpm")
+    assert fp_cpm.plus is not None and fp_cpm.minus is not None
+    np.testing.assert_allclose(fp_cpm.plus + fp_cpm.minus, fp_cpm.combined)
+
+    # footprint_score guards
+    with pytest.raises(ValueError, match="pseudocount"):
+        footprint_score(store, anchors, pseudocount=-0.1)
+    with pytest.raises(ValueError, match="signed normalization"):
+        footprint_score(store, anchors, normalize="zscore")

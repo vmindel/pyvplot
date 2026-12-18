@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from pyvplot.assays import resolve_len_range
-from pyvplot.extract import accumulate_matrix, anchors_on_store_mask
+from pyvplot.extract import accumulate_matrix, accumulate_matrix_pair, anchors_on_store_mask
 from pyvplot.store import FragmentStore
 
 
@@ -28,7 +29,7 @@ class SignalMatrix:
     Implements duck-typed mapping access (``mat["values"]``, ``mat["upstream"]``,
     etc.) and ``__array__`` so it can be passed directly into downstream tools
     or exported with [`to_dict`][pyvplot.SignalMatrix.to_dict]. Plot with
-    [`plot`][pyvplot.SignalMatrix.plot] or [`plot_plotnine`][pyvplot.SignalMatrix.plot_plotnine].
+    [`plot`][pyvplot.SignalMatrix.plot].
 
     Attributes
     ----------
@@ -81,6 +82,7 @@ class SignalMatrix:
     metadata: dict[str, Any] = field(default_factory=dict)
     motif_overlap: str | None = None
     on_store: np.ndarray | None = None
+    is_stranded: bool | None = None
 
     def __post_init__(self) -> None:
         if self.on_store is not None:
@@ -169,15 +171,6 @@ class SignalMatrix:
 
         return plot_signal_matrix_matplotlib(self, **kwargs)
 
-    def plot_plotnine(self, **kwargs: Any) -> Any:
-        """Heatmap (one row per anchor) as a ``plotnine`` ``ggplot``.
-
-        See [`plot_signal_matrix_plotnine`][pyvplot.plotting.plot_signal_matrix_plotnine].
-        """
-        from pyvplot.plotting import plot_signal_matrix_plotnine
-
-        return plot_signal_matrix_plotnine(self, **kwargs)
-
     def normalize(self, method: str = "cpm") -> SignalMatrix:
         """Return a normalized copy of this signal matrix.
 
@@ -191,7 +184,9 @@ class SignalMatrix:
         m = method.lower()
         arr = self.values
 
-        if not self.normalization.startswith("raw"):
+        base_norm = self.normalization.removesuffix("+kmer_bias")
+        has_bias = self.normalization.endswith("+kmer_bias")
+        if base_norm != "raw":
             raise ValueError(
                 f"This matrix is already normalised ({self.normalization!r}); normalising it again "
                 f"with {method!r} would compound the scaling. Call normalize() on the raw matrix."
@@ -232,32 +227,47 @@ class SignalMatrix:
             len_range=self.len_range,
             n_fragments=self.n_fragments,
             assay=self.assay,
-            normalization=m,
+            normalization=f"{m}+kmer_bias" if has_bias else m,
             metadata=dict(self.metadata),
             motif_overlap=self.motif_overlap,
             on_store=self._copy_mask(),
+            is_stranded=self.is_stranded,
         )
 
     def raw_count_scale(self) -> float | None:
         """Value of one raw count in this matrix's current units, or ``None`` if unknown.
 
-        Known for raw (including bias-corrected raw), ``cpm`` and ``rpkm`` matrices.
+        Known for raw, ``cpm`` and ``rpkm`` matrices (including k-mer bias-corrected forms).
         """
-        if self.normalization.startswith("raw"):
+        base = self.normalization.removesuffix("+kmer_bias")
+        if base == "raw":
             return 1.0
         per_million = float(self.n_fragments) / 1e6 if self.n_fragments > 0 else 1.0
-        if self.normalization == "cpm":
+        if base == "cpm":
             return 1.0 / per_million
-        if self.normalization == "rpkm":
+        if base == "rpkm":
             return 1.0 / (per_million * float(self.bin_size) / 1000.0)
         return None
 
     def subset(self, indices: Any) -> SignalMatrix:
         """Return a new [`SignalMatrix`][pyvplot.SignalMatrix] restricted to selected anchor rows."""
-        idx_arr = np.asarray(indices)
+        if isinstance(indices, slice):
+            vals = self.values[indices]
+            ridx = self.region_index[indices]
+            mask = None if self.on_store is None else self.on_store[indices]
+        elif np.ndim(indices) == 0 and not isinstance(indices, (bool, np.bool_)):
+            i = int(indices)
+            vals = self.values[i : i + 1] if i >= 0 else self.values[[i]]
+            ridx = self.region_index[[i]]
+            mask = None if self.on_store is None else self.on_store[[i]]
+        else:
+            idx_arr = np.asarray(indices)
+            vals = self.values[idx_arr]
+            ridx = self.region_index[idx_arr]
+            mask = None if self.on_store is None else self.on_store[idx_arr]
         return SignalMatrix(
-            values=np.ascontiguousarray(self.values[idx_arr], dtype=np.float64),
-            region_index=self.region_index[idx_arr].copy(),
+            values=np.ascontiguousarray(vals, dtype=np.float64),
+            region_index=ridx.copy(),
             upstream=self.upstream,
             downstream=self.downstream,
             bin_size=self.bin_size,
@@ -268,7 +278,8 @@ class SignalMatrix:
             normalization=self.normalization,
             metadata=dict(self.metadata),
             motif_overlap=self.motif_overlap,
-            on_store=None if self.on_store is None else self.on_store[idx_arr].copy(),
+            on_store=None if mask is None else mask.copy(),
+            is_stranded=self.is_stranded,
         )
 
     def mean_profile(self, ci: float | None = None) -> pd.DataFrame:
@@ -306,14 +317,7 @@ class SignalMatrix:
         if ci is not None:
             if not (0.0 < ci < 1.0):
                 raise ValueError("`ci` must be strictly between 0 and 1.")
-            try:
-                from scipy.stats import norm as _norm
-
-                z = float(_norm.ppf(0.5 + 0.5 * ci))
-            except ImportError:
-                # Common fallback for 95% / 90% / 99%
-                z_map = {0.90: 1.6448536, 0.95: 1.9599640, 0.99: 2.5758293}
-                z = z_map.get(round(ci, 2), 1.9599640)
+            z = float(NormalDist().inv_cdf(0.5 + 0.5 * ci))
             df["ci_low"] = mean - z * sem
             df["ci_high"] = mean + z * sem
         return df
@@ -420,6 +424,7 @@ def to_matrix(
         normalization="raw",
         motif_overlap=motif_overlap,
         on_store=anchors_on_store_mask(store, norm),
+        is_stranded=store.is_stranded,
     )
     if normalize is not None:
         mat = mat.normalize(normalize)
@@ -517,12 +522,6 @@ class CutSiteFootprint:
 
         return plot_cut_footprint_matplotlib(self, **kwargs)
 
-    def plot_plotnine(self, **kwargs: Any) -> Any:
-        """Render cut-site footprint with ``plotnine``."""
-        from pyvplot.plotting import plot_cut_footprint_plotnine
-
-        return plot_cut_footprint_plotnine(self, **kwargs)
-
 
 def cut_site_footprint(
     store: FragmentStore,
@@ -589,27 +588,50 @@ def cut_site_footprint(
             "the combined profile is computed."
         )
 
-    def _mat(feat: str) -> SignalMatrix:
-        return to_matrix(
-            store,
-            anchors,
-            flank=flank,
-            upstream=upstream,
-            downstream=downstream,
-            bin_size=bin_size,
-            feature=feat,
-            len_range=len_range,
-            normalize=normalize,
-            motif_overlap=motif_overlap,
-            use_numba=use_numba,
+    if split_strands and normalize is not None and normalize.lower() not in {"cpm", "rpkm"}:
+        raise ValueError(
+            f"cut_site_footprint(..., split_strands=True) requires a linear normalization "
+            f"(None, 'cpm', or 'rpkm') so split ends sum to the combined profile; got {normalize!r}."
         )
 
     def _profile(m: SignalMatrix) -> np.ndarray:
         return _row_profile(m, agg)
 
     if split_strands:
+        up = flank if upstream is None else int(upstream)
+        dn = flank if downstream is None else int(downstream)
+        resolved_len = _resolve_len_range(store, len_range)
+        arr_a, arr_b, norm = accumulate_matrix_pair(
+            store=store,
+            anchors=anchors,
+            upstream=up,
+            downstream=dn,
+            bin_size=bin_size,
+            split_by=split_by,
+            len_range=resolved_len,
+            use_numba=use_numba,
+            motif_overlap=motif_overlap,
+        )
         feats = ("cuts_plus", "cuts_minus") if split_by == "strand" else ("cuts_proximal", "cuts_distal")
-        m_a, m_b = _mat(feats[0]), _mat(feats[1])
+        on_store = anchors_on_store_mask(store, norm)
+        mat_kw: dict[str, Any] = {
+            "region_index": norm.region_index,
+            "upstream": up,
+            "downstream": dn,
+            "bin_size": bin_size,
+            "len_range": resolved_len,
+            "n_fragments": store.n_fragments,
+            "assay": store.assay.name,
+            "normalization": "raw",
+            "motif_overlap": motif_overlap,
+            "on_store": on_store,
+            "is_stranded": store.is_stranded,
+        }
+        m_a = SignalMatrix(values=arr_a, feature=feats[0], **mat_kw)
+        m_b = SignalMatrix(values=arr_b, feature=feats[1], **mat_kw)
+        if normalize is not None:
+            m_a = m_a.normalize(normalize)
+            m_b = m_b.normalize(normalize)
         m_comb = SignalMatrix(
             values=m_a.values + m_b.values,
             region_index=m_a.region_index.copy(),
@@ -623,6 +645,7 @@ def cut_site_footprint(
             normalization=m_a.normalization,
             motif_overlap=motif_overlap,
             on_store=m_a._copy_mask(),
+            is_stranded=m_a.is_stranded,
         )
         p_a, p_b = _profile(m_a), _profile(m_b)
         keep = keep_matrices
@@ -647,7 +670,19 @@ def cut_site_footprint(
             **common,
         )
 
-    m_comb = _mat("cuts")
+    m_comb = to_matrix(
+        store,
+        anchors,
+        flank=flank,
+        upstream=upstream,
+        downstream=downstream,
+        bin_size=bin_size,
+        feature="cuts",
+        len_range=len_range,
+        normalize=normalize,
+        motif_overlap=motif_overlap,
+        use_numba=use_numba,
+    )
     return CutSiteFootprint(
         pos=m_comb.bin_centers,
         combined=_profile(m_comb),
@@ -691,6 +726,13 @@ def footprint_score(
     """
     if motif_half_width <= 0 or flank_width <= 0:
         raise ValueError("`motif_half_width` and `flank_width` must be positive integers.")
+    if pseudocount < 0.0:
+        raise ValueError(f"`pseudocount` must be non-negative, got {pseudocount}.")
+    if normalize is not None and normalize.lower() in {"zscore", "row_zscore"}:
+        raise ValueError(
+            f"footprint_score() cannot use signed normalization {normalize!r} inside log2(); "
+            "use None, 'cpm', 'rpkm', or 'row_sum'."
+        )
 
     total_flank = motif_half_width + flank_width
     mat = to_matrix(

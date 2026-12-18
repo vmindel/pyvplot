@@ -7,19 +7,18 @@ import json
 import warnings
 from array import array
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 import pandas as pd
 
-from pyvplot.assays import AssayConfig, get_assay
+from pyvplot.assays import AssayConfig, get_assay, resolve_len_range
 
 if TYPE_CHECKING:
     from pyvplot.locus import LocusVPlot
     from pyvplot.matrices import CutSiteFootprint, SignalMatrix
-    from pyvplot.pillars import LocusPillarScan
     from pyvplot.qc import PhasogramResult
     from pyvplot.vplot import VPlot
 
@@ -82,12 +81,20 @@ def load_intervals(table: Any, what: str = "Regions") -> pd.DataFrame:
 
 
 def merge_intervals(starts: np.ndarray, ends: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Merge overlapping or touching ``[start, end)`` intervals into sorted, disjoint ones."""
-    if len(starts) == 0:
+    """Merge overlapping or touching ``[start, end)`` intervals into sorted, disjoint ones.
+
+    Empty intervals (``end <= start``) contain no bases and are dropped.
+    """
+    s_raw = np.asarray(starts, dtype=np.int64)
+    e_raw = np.asarray(ends, dtype=np.int64)
+    nonempty = e_raw > s_raw
+    if not np.any(nonempty):
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    order = np.argsort(starts, kind="stable")
-    s = np.asarray(starts, dtype=np.int64)[order]
-    e = np.asarray(ends, dtype=np.int64)[order]
+    s_raw = s_raw[nonempty]
+    e_raw = e_raw[nonempty]
+    order = np.argsort(s_raw, kind="stable")
+    s = s_raw[order]
+    e = e_raw[order]
     reach = np.maximum.accumulate(e)
     new_group = np.empty(len(s), dtype=np.bool_)
     new_group[0] = True
@@ -105,6 +112,8 @@ def _in_regions(
     mode: str,
 ) -> np.ndarray:
     """Boolean mask of fragments that hit the (merged, sorted) regions."""
+    if len(reg_starts) == 0 or len(frag_starts) == 0:
+        return np.zeros(len(frag_starts), dtype=np.bool_)
     fs = frag_starts.astype(np.int64, copy=False)
     fe = frag_ends.astype(np.int64, copy=False)
     if mode == "midpoint":
@@ -355,6 +364,57 @@ class FragmentStore:
             total += len(s)
 
         self.n_fragments: int = total
+        self._length_counts_cache: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _length_counts(self) -> tuple[np.ndarray, np.ndarray]:
+        """Cached ``(unique_lengths, counts)`` across the whole store without concatenating all lengths."""
+        if self._length_counts_cache is not None:
+            return self._length_counts_cache
+        if self.n_fragments == 0:
+            res = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+            self._length_counts_cache = res
+            return res
+
+        global_max = max(self.max_len.values(), default=0)
+        if global_max <= 100_000:
+            hist = np.zeros(global_max + 1, dtype=np.int64)
+            for c in self.starts:
+                s = self.starts[c]
+                if len(s) == 0:
+                    continue
+                fl = self.ends[c] - s
+                bc = np.bincount(fl)
+                hist[: len(bc)] += bc
+            nz = np.flatnonzero(hist)
+            res = (nz.astype(np.int64), hist[nz])
+        else:
+            acc: dict[int, int] = defaultdict(int)
+            for c in self.starts:
+                s = self.starts[c]
+                if len(s) == 0:
+                    continue
+                u, cnt = np.unique(self.ends[c] - s, return_counts=True)
+                for lv, cv in zip(u.tolist(), cnt.tolist(), strict=True):
+                    acc[lv] += cv
+            keys = np.array(sorted(acc), dtype=np.int64)
+            vals = np.array([acc[int(k)] for k in keys], dtype=np.int64)
+            res = (keys, vals)
+
+        self._length_counts_cache = res
+        return res
+
+    def _length_bin_counts(self, min_len: int, max_len: int, len_bin: int) -> np.ndarray:
+        """Genome-wide fragment counts in half-open length bins ``[min_len, max_len)``."""
+        n_len = max(0, int(np.ceil((max_len - min_len) / len_bin)))
+        out = np.zeros(n_len, dtype=np.float64)
+        if n_len == 0 or self.n_fragments == 0:
+            return out
+        uniq, cnt = self._length_counts()
+        in_range = (uniq >= min_len) & (uniq < max_len)
+        if np.any(in_range):
+            bins = (uniq[in_range] - min_len) // len_bin
+            np.add.at(out, bins, cnt[in_range])
+        return out
 
     @property
     def chroms(self) -> list[str]:
@@ -398,14 +458,26 @@ class FragmentStore:
         self,
         min_len: int | None = None,
         max_len: int | None = None,
+        len_range: tuple[int, int] | str | None = None,
         chroms: Collection[str] | None = None,
         exclude_chroms: Collection[str] | None = None,
         dedup: bool = False,
     ) -> FragmentStore:
         """Return a filtered copy of this [`FragmentStore`][pyvplot.FragmentStore].
 
-        Length bounds ``min_len`` and ``max_len`` are inclusive.
+        Length bounds ``min_len`` and ``max_len`` are inclusive. Alternatively,
+        pass ``len_range`` as an inclusive ``(min_len, max_len)`` tuple or named
+        assay size bin (e.g., ``"tf"``, ``"mononucleosome"``).
         """
+        if len_range is not None:
+            if min_len is not None or max_len is not None:
+                raise ValueError("Pass either `len_range` or `min_len`/`max_len`, not both.")
+            resolved = resolve_len_range(self.assay, len_range)
+            if resolved is not None:
+                min_len, max_len = resolved
+        if min_len is not None and max_len is not None and min_len > max_len:
+            raise ValueError(f"Invalid length bounds: min_len ({min_len}) > max_len ({max_len}).")
+
         keep_chroms = set(chroms) if chroms is not None else None
         drop_chroms = set(exclude_chroms) if exclude_chroms is not None else set()
 
@@ -448,6 +520,77 @@ class FragmentStore:
             metadata=dict(self.metadata),
             sort=False,
             dedup=dedup,
+        )
+
+    def downsample(
+        self,
+        n: int | None = None,
+        fraction: float | None = None,
+        seed: int | None = None,
+    ) -> FragmentStore:
+        """Return a randomly subsampled copy (without replacement) for depth-matched comparisons.
+
+        Pass exactly one of ``n`` (target fragment count, capped at ``self.n_fragments``)
+        or ``fraction`` (in ``[0, 1]``). Per-chromosome sort order is preserved.
+        """
+        if (n is None) == (fraction is None):
+            raise ValueError("Pass exactly one of `n` or `fraction`.")
+        if n is not None:
+            target = int(n)
+            if target < 0:
+                raise ValueError(f"`n` must be non-negative, got {n}.")
+            target = min(target, self.n_fragments)
+        else:
+            frac = float(fraction)  # type: ignore[arg-type]
+            if not (0.0 <= frac <= 1.0):
+                raise ValueError(f"`fraction` must be in [0, 1], got {fraction}.")
+            target = int(round(frac * self.n_fragments))
+
+        rng = np.random.default_rng(seed)
+        chrom_list = list(self.starts.keys())
+        counts = np.array([len(self.starts[c]) for c in chrom_list], dtype=np.int64)
+
+        if target == 0 or self.n_fragments == 0:
+            per_chrom = np.zeros(len(chrom_list), dtype=np.int64)
+        elif target >= self.n_fragments:
+            per_chrom = counts.copy()
+        else:
+            per_chrom = rng.multivariate_hypergeometric(counts, target)
+
+        new_starts: dict[str, np.ndarray] = {}
+        new_ends: dict[str, np.ndarray] = {}
+        new_strands: dict[str, np.ndarray] | None = {} if self.strands is not None else None
+
+        for chrom, k in zip(chrom_list, per_chrom.tolist(), strict=True):
+            s = self.starts[chrom]
+            e = self.ends[chrom]
+            st = self.strands[chrom] if self.strands is not None else None
+            if k == 0:
+                new_starts[chrom] = np.empty(0, dtype=np.int32)
+                new_ends[chrom] = np.empty(0, dtype=np.int32)
+                if new_strands is not None:
+                    new_strands[chrom] = np.empty(0, dtype=np.int8)
+            elif k == len(s):
+                new_starts[chrom] = s.copy()
+                new_ends[chrom] = e.copy()
+                if new_strands is not None and st is not None:
+                    new_strands[chrom] = st.copy()
+            else:
+                idx = np.sort(rng.choice(len(s), size=k, replace=False))
+                new_starts[chrom] = s[idx].copy()
+                new_ends[chrom] = e[idx].copy()
+                if new_strands is not None and st is not None:
+                    new_strands[chrom] = st[idx].copy()
+
+        meta = dict(self.metadata)
+        meta["downsampled_from"] = self.n_fragments
+        return FragmentStore(
+            starts=new_starts,
+            ends=new_ends,
+            assay=self.assay,
+            strands=new_strands,
+            metadata=meta,
+            sort=False,
         )
 
     def exclude_regions(
@@ -1098,6 +1241,10 @@ class FragmentStore:
                         is_bedpe = False
 
                 if is_bedpe:
+                    if not cfg.paired_end:
+                        raise ValueError(
+                            f"BEDPE input requires a paired-end assay preset; got single-end assay {cfg.name!r}."
+                        )
                     if len(parts) < 6:
                         continue
                     c1, c2 = parts[0], parts[3]
@@ -1122,8 +1269,10 @@ class FragmentStore:
                     start, end = parse_int_columns(parts, (1, 2), path_obj, lineno)
                     st = 1
                     if not cfg.paired_end:
-                        if (len(parts) >= 6 and parts[5] == "-") or (len(parts) >= 4 and parts[3] == "-"):
-                            st = -1
+                        if len(parts) >= 6 and parts[5] in {"+", "-"}:
+                            st = -1 if parts[5] == "-" else 1
+                        elif len(parts) >= 4 and parts[3] in {"+", "-"}:
+                            st = -1 if parts[3] == "-" else 1
                         pos = (end - 1 + right_shift) if st < 0 else (start + left_shift)
                         start = pos
                         end = pos + 1
@@ -1134,9 +1283,11 @@ class FragmentStore:
                     count = 1
                     if use_count and len(parts) >= 5:
                         try:
-                            count = max(1, int(parts[4]))
+                            count = int(parts[4])
                         except ValueError:
                             count = 1
+                        if count <= 0:
+                            continue
 
                 frag_len = end - start
                 if start < 0 or frag_len <= 0:
@@ -1230,79 +1381,74 @@ class FragmentStore:
                     "Parquet persistence requires `pyarrow`. Install it with `pip install pyvplot[io]`."
                 ) from exc
 
-            chrom_parts: list[np.ndarray] = []
-            start_parts: list[np.ndarray] = []
-            end_parts: list[np.ndarray] = []
-            strand_parts: list[np.ndarray] = []
-
-            for chrom in self.chroms:
-                n = len(self.starts[chrom])
-                if n == 0:
-                    continue
-                chrom_parts.append(np.repeat(chrom, n))
-                start_parts.append(self.starts[chrom])
-                end_parts.append(self.ends[chrom])
-                if self.strands is not None:
-                    strand_parts.append(self.strands[chrom])
+            nonempty_chroms = [c for c in self.chroms if len(self.starts[c]) > 0]
+            meta_payload["chrom_row_groups"] = {c: idx for idx, c in enumerate(nonempty_chroms)}
 
             fields = [
-                pa.field("chrom", pa.string()),
+                pa.field("chrom", pa.dictionary(pa.int32(), pa.string())),
                 pa.field("start", pa.int32()),
                 pa.field("end", pa.int32()),
             ]
-            cols: list[Any] = [
-                pa.array(np.concatenate(chrom_parts) if chrom_parts else [], type=pa.string()),
-                pa.array(
-                    np.concatenate(start_parts) if start_parts else np.empty(0, dtype=np.int32),
-                    type=pa.int32(),
-                ),
-                pa.array(
-                    np.concatenate(end_parts) if end_parts else np.empty(0, dtype=np.int32),
-                    type=pa.int32(),
-                ),
-            ]
             if self.strands is not None:
                 fields.append(pa.field("strand", pa.int8()))
-                cols.append(
-                    pa.array(
-                        np.concatenate(strand_parts)
-                        if strand_parts
-                        else np.empty(0, dtype=np.int8),
-                        type=pa.int8(),
-                    )
-                )
 
             schema = pa.schema(
                 fields,
                 metadata={b"pyvplot_meta": json.dumps(meta_payload).encode("utf-8")},
             )
-            table = pa.Table.from_arrays(cols, schema=schema)
-            pq.write_table(table, out_path)
+            with pq.ParquetWriter(out_path, schema) as writer:
+                for chrom in nonempty_chroms:
+                    n = len(self.starts[chrom])
+                    chrom_col = pa.DictionaryArray.from_arrays(
+                        np.zeros(n, dtype=np.int32),
+                        pa.array([chrom], type=pa.string()),
+                    )
+                    cols: list[Any] = [
+                        chrom_col,
+                        pa.array(self.starts[chrom], type=pa.int32()),
+                        pa.array(self.ends[chrom], type=pa.int32()),
+                    ]
+                    if self.strands is not None:
+                        cols.append(pa.array(self.strands[chrom], type=pa.int8()))
+                    writer.write_table(pa.Table.from_arrays(cols, schema=schema))
             return out_path
 
         raise ValueError(f"Unsupported format {fmt!r}; expected 'npz' or 'parquet'.")
 
     @classmethod
-    def load(cls, path: str | Path, format: str | None = None) -> FragmentStore:
-        """Load a persisted [`FragmentStore`][pyvplot.FragmentStore] from ``.npz`` or ``.parquet``."""
+    def load(
+        cls,
+        path: str | Path,
+        format: str | None = None,
+        chroms: Collection[str] | None = None,
+    ) -> FragmentStore:
+        """Load a persisted [`FragmentStore`][pyvplot.FragmentStore] from ``.npz`` or ``.parquet``.
+
+        Pass ``chroms`` (e.g. ``{"chr1"}``) to load only selected chromosomes without
+        reading the rest of the file into memory.
+        """
         in_path = Path(path)
         fmt = format.lower() if format is not None else None
         if fmt is None:
             fmt = "parquet" if in_path.suffix.lower() in {".parquet", ".pq"} else "npz"
+        keep_chroms = set(chroms) if chroms is not None else None
 
         if fmt == "npz":
             with np.load(in_path, allow_pickle=False) as data:
                 meta = json.loads(str(data["__meta__"].item()))
                 assay = AssayConfig.from_dict(meta["assay"])
-                chroms: list[str] = meta["chroms"]
+                all_chroms: list[str] = meta["chroms"]
                 is_stranded: bool = bool(meta.get("is_stranded", False))
-                starts = {c: np.ascontiguousarray(data[f"s_{i}"], dtype=np.int32) for i, c in enumerate(chroms)}
-                ends = {c: np.ascontiguousarray(data[f"e_{i}"], dtype=np.int32) for i, c in enumerate(chroms)}
-                strands = (
-                    {c: np.ascontiguousarray(data[f"t_{i}"], dtype=np.int8) for i, c in enumerate(chroms)}
-                    if is_stranded
-                    else None
-                )
+                starts: dict[str, np.ndarray] = {}
+                ends: dict[str, np.ndarray] = {}
+                strands: dict[str, np.ndarray] | None = {} if is_stranded else None
+                for i, c in enumerate(all_chroms):
+                    if keep_chroms is not None and c not in keep_chroms:
+                        continue
+                    starts[c] = np.ascontiguousarray(data[f"s_{i}"], dtype=np.int32)
+                    ends[c] = np.ascontiguousarray(data[f"e_{i}"], dtype=np.int32)
+                    if strands is not None:
+                        strands[c] = np.ascontiguousarray(data[f"t_{i}"], dtype=np.int8)
             return cls(
                 starts=starts,
                 ends=ends,
@@ -1314,52 +1460,104 @@ class FragmentStore:
 
         if fmt == "parquet":
             try:
+                import pyarrow as pa
                 import pyarrow.parquet as pq
             except ImportError as exc:
                 raise ImportError(
                     "Parquet loading requires `pyarrow`. Install it with `pip install pyvplot[io]`."
                 ) from exc
 
-            table = pq.read_table(in_path)
-            raw_meta = (table.schema.metadata or {}).get(b"pyvplot_meta")
+            pf = pq.ParquetFile(in_path)
+            schema_arrow = pf.schema_arrow
+            raw_meta = (schema_arrow.metadata or {}).get(b"pyvplot_meta")
             if raw_meta is not None:
                 meta = json.loads(raw_meta.decode("utf-8"))
                 assay = AssayConfig.from_dict(meta["assay"])
                 expected_chroms: list[str] = meta.get("chroms", [])
-                is_stranded = bool(meta.get("is_stranded", "strand" in table.column_names))
+                is_stranded = bool(meta.get("is_stranded", "strand" in schema_arrow.names))
                 extra_meta = meta.get("metadata", {})
+                chrom_rgs: dict[str, int] | None = meta.get("chrom_row_groups")
             else:
                 assay = get_assay("generic")
                 expected_chroms = []
-                is_stranded = "strand" in table.column_names
+                is_stranded = "strand" in schema_arrow.names
                 extra_meta = {}
+                chrom_rgs = None
 
-            chrom_arr = table["chrom"].to_numpy(zero_copy_only=False)
+            selected_expected = (
+                [c for c in expected_chroms if c in keep_chroms]
+                if keep_chroms is not None
+                else list(expected_chroms)
+            )
+            starts = {c: np.empty(0, dtype=np.int32) for c in selected_expected}
+            ends = {c: np.empty(0, dtype=np.int32) for c in selected_expected}
+            strands = {c: np.empty(0, dtype=np.int8) for c in selected_expected} if is_stranded else None
+
+            if chrom_rgs is not None and pf.num_row_groups == len(chrom_rgs):
+                cols = ["start", "end", *(["strand"] if is_stranded else [])]
+                for c, rg_idx in chrom_rgs.items():
+                    if keep_chroms is not None and c not in keep_chroms:
+                        continue
+                    rg = pf.read_row_group(rg_idx, columns=cols)
+                    starts[c] = np.ascontiguousarray(
+                        rg["start"].to_numpy(zero_copy_only=False), dtype=np.int32
+                    )
+                    ends[c] = np.ascontiguousarray(
+                        rg["end"].to_numpy(zero_copy_only=False), dtype=np.int32
+                    )
+                    if strands is not None:
+                        strands[c] = np.ascontiguousarray(
+                            rg["strand"].to_numpy(zero_copy_only=False), dtype=np.int8
+                        )
+                return cls(
+                    starts=starts,
+                    ends=ends,
+                    assay=assay,
+                    strands=strands,
+                    metadata=extra_meta,
+                    sort=False,
+                )
+
+            table = pf.read()
             start_arr = table["start"].to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
             end_arr = table["end"].to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
-            strand_arr = (
-                table["strand"].to_numpy(zero_copy_only=False).astype(np.int8, copy=False)
-                if is_stranded and "strand" in table.column_names
-                else None
-            )
+            strand_arr: np.ndarray | None = None
+            if is_stranded and "strand" in table.column_names:
+                raw_st = table["strand"].to_numpy(zero_copy_only=False)
+                if np.issubdtype(raw_st.dtype, np.number):
+                    strand_arr = np.where(raw_st < 0, -1, 1).astype(np.int8)
+                else:
+                    strand_arr = np.where(
+                        np.isin(raw_st.astype(str), ["-", "-1"]), -1, 1
+                    ).astype(np.int8)
 
-            starts: dict[str, np.ndarray] = {c: np.empty(0, dtype=np.int32) for c in expected_chroms}
-            ends: dict[str, np.ndarray] = {c: np.empty(0, dtype=np.int32) for c in expected_chroms}
-            strands: dict[str, np.ndarray] | None = (
-                {c: np.empty(0, dtype=np.int8) for c in expected_chroms} if is_stranded else None
-            )
-
-            if len(chrom_arr) > 0:
-                # Partition by chromosome preserving order
-                unique_chroms, idx = np.unique(chrom_arr, return_index=True)
-                ordered_chroms = unique_chroms[np.argsort(idx)]
-                for c in ordered_chroms:
-                    c_str = str(c)
-                    mask = chrom_arr == c
-                    starts[c_str] = np.ascontiguousarray(start_arr[mask], dtype=np.int32)
-                    ends[c_str] = np.ascontiguousarray(end_arr[mask], dtype=np.int32)
-                    if strands is not None and strand_arr is not None:
-                        strands[c_str] = np.ascontiguousarray(strand_arr[mask], dtype=np.int8)
+            if len(start_arr) > 0:
+                chrom_arr = table["chrom"].combine_chunks()
+                chrom_dict = (
+                    chrom_arr if pa.types.is_dictionary(chrom_arr.type) else chrom_arr.dictionary_encode()
+                )
+                dict_vals = [str(v) for v in chrom_dict.dictionary.to_pylist()]
+                codes = chrom_dict.indices.to_numpy(zero_copy_only=False)
+                # Partition by integer dictionary code (avoids O(n_chroms * N) Python string scans)
+                n_codes = len(dict_vals)
+                if n_codes > 0:
+                    order_c = np.argsort(codes, kind="stable")
+                    sorted_codes = codes[order_c]
+                    boundaries = np.flatnonzero(np.diff(sorted_codes)) + 1
+                    starts_b = np.concatenate(([0], boundaries))
+                    ends_b = np.concatenate((boundaries, [len(sorted_codes)]))
+                    # Preserve first-appearance chromosome order
+                    first_pos = {int(sorted_codes[a]): int(order_c[a]) for a, _ in zip(starts_b, ends_b, strict=True)}
+                    slices_by_code = {int(sorted_codes[a]): order_c[a:b] for a, b in zip(starts_b, ends_b, strict=True)}
+                    for code_id in sorted(first_pos, key=first_pos.__getitem__):
+                        c_str = dict_vals[code_id]
+                        if keep_chroms is not None and c_str not in keep_chroms:
+                            continue
+                        idxs = slices_by_code[code_id]
+                        starts[c_str] = np.ascontiguousarray(start_arr[idxs], dtype=np.int32)
+                        ends[c_str] = np.ascontiguousarray(end_arr[idxs], dtype=np.int32)
+                        if strands is not None and strand_arr is not None:
+                            strands[c_str] = np.ascontiguousarray(strand_arr[idxs], dtype=np.int8)
 
             return cls(
                 starts=starts,
@@ -1567,104 +1765,6 @@ class FragmentStore:
         from pyvplot.qc import qc_summary
 
         return qc_summary(self, peaks=peaks)
-
-    def scan_locus_pillars(
-        self,
-        region: Any,
-        *,
-        len_range: tuple[int, int] = (20, 250),
-        len_bin: int = 10,
-        tf_len_range: tuple[int, int] = (20, 120),
-        pillar_window: int = 3,
-        footprint_widths: Sequence[int] | np.ndarray | None = None,
-        motif_width_range: tuple[int, int] = (10, 24),
-        flank_pad: int = 2,
-        flank_mode: str = "both",
-        pseudocount: float = 2.0,
-        min_pillar_score: float = 8.0,
-        min_len_bins: int = 4,
-        min_pillar_prominence: float = 2.0,
-        min_protection_score: float | None = None,
-        min_raw_protection: float = 0.20,
-        min_motif_distance: int = 12,
-        expected_cuts: np.ndarray | Callable[[str, int, int], np.ndarray] | None = None,
-        caller: str = "profile",
-    ) -> LocusPillarScan:
-        """Scan one window for multi-length cut pillars and protected motifs. Same as [`pyvplot.scan_locus_pillars`][pyvplot.scan_locus_pillars]."""
-        from pyvplot.pillars import scan_locus_pillars
-
-        return scan_locus_pillars(
-            self,
-            region,
-            len_range=len_range,
-            len_bin=len_bin,
-            tf_len_range=tf_len_range,
-            pillar_window=pillar_window,
-            footprint_widths=footprint_widths,
-            motif_width_range=motif_width_range,
-            flank_pad=flank_pad,
-            flank_mode=flank_mode,
-            pseudocount=pseudocount,
-            min_pillar_score=min_pillar_score,
-            min_len_bins=min_len_bins,
-            min_pillar_prominence=min_pillar_prominence,
-            min_protection_score=min_protection_score,
-            min_raw_protection=min_raw_protection,
-            min_motif_distance=min_motif_distance,
-            expected_cuts=expected_cuts,
-            caller=caller,
-        )
-
-    def scan_genome_pillars(
-        self,
-        *,
-        chroms: Collection[str] | None = None,
-        len_range: tuple[int, int] = (20, 250),
-        len_bin: int = 10,
-        tf_len_range: tuple[int, int] = (20, 120),
-        pillar_window: int = 3,
-        motif_width_range: tuple[int, int] = (10, 24),
-        footprint_widths: Sequence[int] | np.ndarray | None = None,
-        flank_pad: int = 2,
-        min_bin_frags: int = 12,
-        flank_mode: str = "both",
-        pseudocount: float = 2.0,
-        min_pillar_score: float = 8.0,
-        min_len_bins: int = 4,
-        min_pillar_prominence: float = 2.0,
-        min_protection_score: float | None = None,
-        min_raw_protection: float = 0.20,
-        min_motif_distance: int = 12,
-        expected_cuts: Callable[[str, int, int], np.ndarray] | None = None,
-        return_pillars: bool = False,
-        caller: str = "profile",
-    ) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
-        """Scan active windows genome-wide for protected motifs and cut pillars. Same as [`pyvplot.scan_genome_pillars`][pyvplot.scan_genome_pillars]."""
-        from pyvplot.pillars import scan_genome_pillars
-
-        return scan_genome_pillars(
-            self,
-            chroms=chroms,
-            len_range=len_range,
-            len_bin=len_bin,
-            tf_len_range=tf_len_range,
-            pillar_window=pillar_window,
-            motif_width_range=motif_width_range,
-            footprint_widths=footprint_widths,
-            flank_pad=flank_pad,
-            min_bin_frags=min_bin_frags,
-            flank_mode=flank_mode,
-            pseudocount=pseudocount,
-            min_pillar_score=min_pillar_score,
-            min_len_bins=min_len_bins,
-            min_pillar_prominence=min_pillar_prominence,
-            min_protection_score=min_protection_score,
-            min_raw_protection=min_raw_protection,
-            min_motif_distance=min_motif_distance,
-            expected_cuts=expected_cuts,
-            return_pillars=return_pillars,
-            caller=caller,
-        )
 
     @classmethod
     def merge(

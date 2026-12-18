@@ -50,9 +50,9 @@ vp_diff = vp_mut.diff(
 )
 ```
 
-`vp_diff.is_diff` is `True`, so `.plot()` and `.plot_plotnine()` automatically switch to a diverging red-white-blue scale centered at `0`.
+`vp_diff.is_diff` is `True`, so `.plot()` automatically switches to a diverging red-white-blue scale centered at `0` (or at `1.0` for `mode="ratio"`). Signed normalizations (`"log2_oe"`, `"row_zscore"`) also auto-select a diverging scale centered at `0`. Pass `marginals=True` to `.plot()` to attach 1D positional and length marginals alongside the heatmap.
 
-## Marginals, Tidy Export & Faceted `VPlotCollection`
+## Marginals, Tidy Export & Multi-Panel `VPlotCollection`
 
 ```python
 tf_profile = vp_wt.marginal_position(len_range=(30, 120))   # or len_range="tf"
@@ -64,7 +64,7 @@ coll = (
     .add(vp_mut.normalize("cpm_per_anchor"), tf="CTCF", condition="Mut")
 )
 df = coll.to_dataframe()
-p = coll.plot_plotnine(facet="tf ~ condition", cmap="magma")
+fig, axes = coll.plot(rows="tf", cols="condition", cmap="magma")   # shared-scale matplotlib grid
 ```
 
 ## Footguns

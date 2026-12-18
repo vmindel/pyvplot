@@ -461,3 +461,112 @@ def test_from_bam_verbose_name_sorted_does_not_log_every_switch(tmp_path: Path, 
     assert store.n_fragments == 200
     assert err.count("now on chr1") == 1 and err.count("now on chr2") == 1
     assert err.count("[pyvplot.from_bam") <= 6  # header, 2 chromosomes, finished, done
+
+
+def test_filter_len_range_downsample_and_cached_length_counts():
+    rng = np.random.default_rng(42)
+    s1 = rng.integers(0, 100_000, size=300, dtype=np.int32)
+    fl1 = rng.integers(30, 220, size=300, dtype=np.int32)
+    s2 = rng.integers(0, 50_000, size=100, dtype=np.int32)
+    fl2 = rng.integers(30, 220, size=100, dtype=np.int32)
+    store = FragmentStore({"chr1": s1, "chr2": s2}, {"chr1": s1 + fl1, "chr2": s2 + fl2}, assay="chec")
+
+    # filter(len_range=...) matches explicit bounds
+    by_name = store.filter(len_range="tf")
+    by_bounds = store.filter(min_len=20, max_len=120)
+    assert by_name.n_fragments == by_bounds.n_fragments
+    with pytest.raises(ValueError, match="not both"):
+        store.filter(min_len=20, len_range="tf")
+    with pytest.raises(ValueError, match="min_len"):
+        store.filter(min_len=200, max_len=100)
+
+    # downsample(n=...) and downsample(fraction=...)
+    sub_n = store.downsample(n=100, seed=7)
+    assert sub_n.n_fragments == 100
+    sub_n2 = store.downsample(n=100, seed=7)
+    for c in store.chroms:
+        np.testing.assert_array_equal(sub_n.starts[c], sub_n2.starts[c])
+        assert np.all(np.diff(sub_n.starts[c]) >= 0)
+
+    sub_f = store.downsample(fraction=0.25, seed=7)
+    assert sub_f.n_fragments == 100
+    assert store.downsample(n=10_000, seed=0).n_fragments == store.n_fragments
+    with_empty = FragmentStore(
+        {"chr1": s1, "chrEmpty": np.empty(0, dtype=np.int32), "chr2": s2},
+        {"chr1": s1 + fl1, "chrEmpty": np.empty(0, dtype=np.int32), "chr2": s2 + fl2},
+        assay="chec",
+    )
+    assert with_empty.downsample(n=50, seed=3).n_fragments == 50
+    with pytest.raises(ValueError, match="exactly one"):
+        store.downsample(n=10, fraction=0.5)
+
+    # Cached _length_counts parity, including giant SV outlier (>100_000 bp)
+    big = FragmentStore(
+        {"chr1": np.array([10, 20, 30], dtype=np.int32)},
+        {"chr1": np.array([60, 70, 250_030], dtype=np.int32)},
+        assay="generic",
+    )
+    u, cnt = big._length_counts()
+    np.testing.assert_array_equal(u, [50, 250_000])
+    np.testing.assert_array_equal(cnt, [2, 1])
+
+
+def test_selective_load_empty_parquet_and_external_string_strands(tmp_path: Path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    store = FragmentStore(
+        starts={"chr1": np.array([10, 50]), "chr2": np.array([20, 80, 90])},
+        ends={"chr1": np.array([60, 120]), "chr2": np.array([70, 140, 150])},
+        assay="chec",
+    )
+    for ext in (".npz", ".parquet"):
+        p = store.save(tmp_path / f"multi{ext}")
+        sub = FragmentStore.load(p, chroms=["chr2"])
+        assert sub.chroms == ["chr2"]
+        assert sub.n_fragments == 3
+        np.testing.assert_array_equal(sub.starts["chr2"], store.starts["chr2"])
+
+    # Empty store roundtrip in Parquet
+    empty = FragmentStore(starts={}, ends={}, assay="chec")
+    p_empty = empty.save(tmp_path / "empty.parquet")
+    back_empty = FragmentStore.load(p_empty)
+    assert back_empty.n_fragments == 0 and back_empty.chroms == []
+
+    # External Parquet with string "+" / "-" strands
+    ext_path = tmp_path / "ext_exo.parquet"
+    tbl = pa.table(
+        {
+            "chrom": ["chr1", "chr1"],
+            "start": pa.array([100, 200], type=pa.int32()),
+            "end": pa.array([101, 201], type=pa.int32()),
+            "strand": ["+", "-"],
+        }
+    )
+    pq.write_table(tbl, str(ext_path))
+    ext_loaded = FragmentStore.load(ext_path)
+    assert ext_loaded.is_stranded is True
+    assert ext_loaded.strands is not None
+    np.testing.assert_array_equal(ext_loaded.strands["chr1"], [1, -1])
+
+
+def test_from_fragments_bed_strand_column_zero_count_and_bedpe_stranded(tmp_path: Path):
+    # 6-col stranded BED where col4 (name) is '-' and col6 (strand) is '+'
+    bed6 = tmp_path / "exo.bed"
+    bed6.write_text("chr1\t100\t101\t-\t0\t+\nchr1\t200\t201\t+\t0\t-\n", encoding="utf-8")
+    exo = FragmentStore.from_fragments_bed(bed6, assay="chip_exo")
+    assert exo.strands is not None
+    np.testing.assert_array_equal(exo.strands["chr1"], [1, -1])
+
+    # use_count=True with count <= 0 skips the row instead of adding 1
+    frag_zero = tmp_path / "zero.tsv"
+    frag_zero.write_text("chr1\t100\t150\tBC1\t0\nchr1\t200\t260\tBC2\t2\n", encoding="utf-8")
+    st_z = FragmentStore.from_fragments_bed(frag_zero, assay="atac", use_count=True)
+    assert st_z.n_fragments == 2
+    np.testing.assert_array_equal(st_z.starts["chr1"], [200, 200])
+
+    # BEDPE with single-end stranded assay raises clearly
+    bedpe = tmp_path / "pairs.bedpe"
+    bedpe.write_text("chr1\t100\t150\tchr1\t200\t250\tr1\t60\t+\t-\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="BEDPE"):
+        FragmentStore.from_fragments_bed(bedpe, assay="chip_exo")

@@ -59,7 +59,11 @@ fig, (ax_profile, ax_heatmap) = mat.normalize("cpm").plot()
 order = np.argsort(-scores["protection_score"].to_numpy())
 mat.plot(order=order, title="Sorted by protection score")
 
-mat.plot_plotnine()     # same heatmap as a ggplot object (geom_raster); slow beyond ~1e6 cells
+# Compose two heatmaps side by side with matplotlib subfigures:
+fig = plt.figure(figsize=(8, 6))
+subfigs = fig.subfigures(1, 2)
+mat_tf.normalize("cpm").plot(fig=subfigs[0], title="TF (20-120 bp)")
+mat_nuc.normalize("cpm").plot(fig=subfigs[1], title="Nucleosome (130-200 bp)")
 ```
 
 Below, 300 simulated sites (100 strongly bound, 100 weakly bound, 100 unbound) sorted by mean:
@@ -145,7 +149,3 @@ print(scores[["center_cuts", "flank_cuts", "protection_score", "footprint_depth"
 motif_bound            0.0       140.0              5.83             -2.8
 motif_unbound         20.0        60.0              0.25             -0.2
 ```
-
-## De-novo footprints
-
-`footprint_score()` needs the motif positions. To call bound sites without them, from where fragment ends of many lengths pile up, see [De-novo footprints from cut pillars](pillar-scanning.md).
